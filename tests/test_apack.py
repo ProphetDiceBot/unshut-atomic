@@ -230,5 +230,15 @@ def test_apack_v2_reader_roundtrip(tmp_path):
         hits = reader.search_vector(c0[1], k=2)
         assert hits[0]["title"] == "Saturn"
         assert "icy rings" in hits[0]["text"]
+
+        # Verify whole-article lookup and library_info (Unshut parity)
+        art = reader.article("Saturn")
+        assert len(art) == 1
+        assert art[0]["section"] == "Introduction"
+        assert "icy rings" in art[0]["text"]
+
+        info = reader.library_info()
+        assert info["num_passages"] == 4
+        assert info["no_match_threshold"] == 0.45
     finally:
         reader.close()

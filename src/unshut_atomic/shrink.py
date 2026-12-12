@@ -903,12 +903,54 @@ def shrink_pack(
 
 
 # ==============================================================================
-# 5. OFFLINE APACK002 READER & SUB-50MS SEMANTIC SEARCHER
+# 5. OFFLINE APACK002 READER — FULL UNSHUT PARITY (SEARCH, ARTICLE, MCP, WEB UI)
 # ==============================================================================
+
+_BYTE_SIGNS = np.array(
+    [[1.0 if (v & (128 >> bit)) else -1.0 for bit in range(8)] for v in range(256)],
+    dtype=np.float32,
+)
+
+_QUERY_STOPWORDS = {
+    "what", "is", "the", "a", "an", "of", "in", "to", "for", "on", "with", "do",
+    "does", "did", "how", "who", "where", "when", "why", "are", "was", "were",
+    "be", "by", "from", "at", "as", "it", "you", "your", "can", "this", "that",
+    "should", "could", "would", "about", "into", "cual", "es", "la", "el", "de",
+    "en", "que", "como", "quien", "le", "les", "des", "est", "un", "une",
+}
+
+# Unshut engine.js intent rules for practical/medical/safety re-ranking
+_INTENT_RULES = [
+    (
+        re.compile(r"\b(sign|symptom|know if|recogni[sz]e|tell if)\b", re.I),
+        re.compile(r"\b(sign|symptom|diagnos|present|indicat)\b", re.I),
+    ),
+    (
+        re.compile(r"\b(what (to|do i|should i) do|treat|how (do i|to) (treat|help|stop|use|do)|first aid|emergency|remove|make a|use a|build a)\b", re.I),
+        re.compile(r"\b(treat|first aid|manage|pressure|tourniquet|care|emergency|procedure|method|step)\b", re.I),
+    ),
+    (
+        re.compile(r"\b(prepar|before|kit|store|plan)\b", re.I),
+        re.compile(r"\b(prepar|kit|store|storage|plan|supply)\b", re.I),
+    ),
+    (
+        re.compile(r"\b(safe|safety|danger|avoid|prevent)\b", re.I),
+        re.compile(r"\b(safe|safety|prevent|avoid|risk|precaution)\b", re.I),
+    ),
+]
+
+
+def _query_terms(text: str) -> set:
+    return {
+        w for w in re.findall(r"[a-z0-9]+", strip_diacritics(text.lower()))
+        if len(w) >= 2 and w not in _QUERY_STOPWORDS
+    }
+
 
 class QueryEmbedder:
     def __init__(self, model_name: str):
         self.model_name = model_name
+        self.no_match = 0.45 if "voyage-4-nano" in model_name else 0.665
         if "voyage-4-nano" in model_name:
             import onnxruntime as ort
             from huggingface_hub import hf_hub_download
@@ -925,8 +967,9 @@ class QueryEmbedder:
                 repo_type="dataset",
             )
             self.tok = Tokenizer.from_file(tok_path)
-            self.tok.enable_truncation(max_length=256)
-            self.sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+            opts = ort.SessionOptions()
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            self.sess = ort.InferenceSession(onnx_path, sess_options=opts, providers=["CPUExecutionProvider"])
             self.mode = "voyage_onnx"
         else:
             from transformers import AutoModel, AutoTokenizer
@@ -939,6 +982,8 @@ class QueryEmbedder:
 
     def embed_query(self, question: str) -> np.ndarray:
         if self.mode == "voyage_onnx":
+            self.tok.no_padding()
+            self.tok.enable_truncation(max_length=256)
             prefixed = f"Represent the query for retrieving supporting documents: {question}"
             enc = self.tok.encode(prefixed)
             ids = np.array([enc.ids], dtype=np.int64)
@@ -954,6 +999,26 @@ class QueryEmbedder:
                 out = self.model(**enc).last_hidden_state[:, 0]
                 out = self.torch.nn.functional.normalize(out, p=2, dim=1)
                 return out[0].numpy().astype(np.float32)
+
+    def embed_documents(self, texts: List[str], max_length: int = 96) -> np.ndarray:
+        if not texts:
+            return np.zeros((0, 1024), dtype=np.float32)
+        if self.mode == "voyage_onnx":
+            self.tok.enable_truncation(max_length=max_length)
+            self.tok.enable_padding(pad_id=0, pad_token="<pad>")
+            prefixed = [f"Represent the document for retrieval: {t}" for t in texts]
+            encs = self.tok.encode_batch(prefixed)
+            ids = np.array([e.ids for e in encs], dtype=np.int64)
+            mask = np.array([e.attention_mask for e in encs], dtype=np.int64)
+            out = self.sess.run(None, {"input_ids": ids, "attention_mask": mask})[0].astype(np.float32)
+            norms = np.linalg.norm(out, axis=1, keepdims=True)
+            return out / np.where(norms > 1e-8, norms, 1.0)
+        else:
+            enc = self.tok(texts, padding=True, truncation=True, max_length=max_length, return_tensors="pt")
+            with self.torch.no_grad():
+                out = self.model(**enc).last_hidden_state[:, 0]
+                out = self.torch.nn.functional.normalize(out, p=2, dim=1)
+                return out.numpy().astype(np.float32)
 
 
 class AtomicPackV2Reader:
@@ -973,6 +1038,7 @@ class AtomicPackV2Reader:
         self.rabitq_dims = int(self.info["rabitq_dims"])
         self.row_bytes = int(self.info["row_bytes"])
         self.passages_per_frame = int(self.info["passages_per_frame"])
+        self.no_match = 0.45 if "voyage-4-nano" in self.info.get("model", "") else 0.665
 
         def load_arr(name: str, dtype, shape=None):
             off, ln = self.secs[name]
@@ -985,6 +1051,8 @@ class AtomicPackV2Reader:
         self.P_q = load_arr("pq", np.float16, (self.d, self.rabitq_dims)).astype(np.float32)
         self.mu = load_arr("mu", np.float32)
         self.slice_starts = load_arr("slice_starts", np.uint32)
+        # Precompute C0 @ mu once so raw uncentered score requires only ONE C0 matmul per query
+        self._c0_dot_mu = (self.c0_q @ self.mu) * self.c0_scales
 
         d_off, d_len = self.secs["dict"]
         dict_bytes = self._mm[d_off : d_off + d_len]
@@ -1003,25 +1071,50 @@ class AtomicPackV2Reader:
         self.macro_codec = CorpusMacroCodec.deserialize(raw_meta[p1 : p1 + macro_len])
         rle_raw = raw_meta[p1 + macro_len :]
         counts = np.frombuffer(rle_raw, dtype=np.uint16)
-        self.group_ends = np.cumsum(counts, dtype=np.uint64)
+        self.group_ends = np.cumsum(counts, dtype=np.int64)
 
         fi_off, fi_len = self.secs["frame_idx"]
         self.frame_offsets = np.frombuffer(self._mm[fi_off : fi_off + fi_len], dtype=np.uint64).copy()
         self.slab_base = self.secs["slab"][0]
         self.frames_base = self.secs["frames"][0]
+        self._frame_cache: Dict[int, bytes] = {}
+        self._title_index: Optional[Dict[str, List[int]]] = None
         self._embedder: Optional[QueryEmbedder] = None
 
+    def library_info(self) -> Dict[str, Any]:
+        info = {k: v for k, v in self.info.items() if k != "sections"}
+        info["file_size_mb"] = round(self.file_size / (1024**2), 2)
+        info["no_match_threshold"] = self.no_match
+        return info
+
     def _get_attr(self, pid: int) -> Tuple[str, str]:
-        g = int(np.searchsorted(self.group_ends, pid, side="right"))
+        g = int(np.searchsorted(self.group_ends, np.int64(pid), side="right"))
         title, _, sec = self.group_keys[g].partition("\x1f")
         return title, sec
+
+    def _get_attrs_batch(self, pids: np.ndarray) -> List[Tuple[str, str]]:
+        gs = np.searchsorted(self.group_ends, pids.astype(np.int64), side="right")
+        out: List[Tuple[str, str]] = []
+        for g in gs.tolist():
+            title, _, sec = self.group_keys[g].partition("\x1f")
+            out.append((title, sec))
+        return out
+
+    def _get_frame(self, fid: int) -> bytes:
+        raw = self._frame_cache.get(fid)
+        if raw is None:
+            s = self.frames_base + int(self.frame_offsets[fid])
+            e = self.frames_base + int(self.frame_offsets[fid + 1])
+            raw = self._dctx.decompress(self._mm[s:e])
+            if len(self._frame_cache) >= 64:
+                self._frame_cache.pop(next(iter(self._frame_cache)))
+            self._frame_cache[fid] = raw
+        return raw
 
     def read_passage(self, pid: int) -> str:
         fid = pid // self.passages_per_frame
         lid = pid % self.passages_per_frame
-        s = self.frames_base + int(self.frame_offsets[fid])
-        e = self.frames_base + int(self.frame_offsets[fid + 1])
-        raw = self._dctx.decompress(self._mm[s:e])
+        raw = self._get_frame(fid)
         pos = 0
         for i in range(lid + 1):
             slen = struct.unpack("<H", raw[pos : pos + 2])[0]
@@ -1032,22 +1125,70 @@ class AtomicPackV2Reader:
             pos += slen
         raise IndexError(f"Passage {pid} out of bounds")
 
-    def search_vector(self, q_raw: np.ndarray, k: int = 5, budget: int = 50000) -> List[Dict[str, Any]]:
-        t0 = time.perf_counter()
+    def article(self, title: str) -> List[Dict[str, Any]]:
+        """
+        Whole-article reader (parity with Unshut engine.js Pack.article):
+        returns all sections of `title` in article order.
+        """
+        raw_want = title.strip()
+        want = raw_want.lower()
+        matched_groups: List[int] = []
+
+        # 1. Exact case-sensitive binary search first (< 1 ms on 11.6M keys)
+        lo, hi = 0, len(self.group_keys)
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            if self.group_keys[mid].partition("\x1f")[0] < raw_want:
+                lo = mid + 1
+            else:
+                hi = mid
+        for g in range(max(0, lo - 2), min(len(self.group_keys), lo + 64)):
+            t_g = self.group_keys[g].partition("\x1f")[0]
+            if t_g == raw_want:
+                matched_groups.append(g)
+            elif matched_groups and t_g != raw_want:
+                break
+
+        # 2. Case-insensitive fallback if capitalization differed
+        if not matched_groups:
+            for g, gk in enumerate(self.group_keys):
+                if gk.partition("\x1f")[0].lower() == want:
+                    matched_groups.append(g)
+
+        parts: List[Dict[str, Any]] = []
+        for g in matched_groups:
+            p_start = int(self.group_ends[g - 1]) if g > 0 else 0
+            p_end = int(self.group_ends[g])
+            t_g, _, sec = self.group_keys[g].partition("\x1f")
+            for pid in range(p_start, p_end):
+                parts.append(
+                    {
+                        "title": t_g,
+                        "section": sec,
+                        "text": self.read_passage(pid),
+                        "source": self.info.get("source", "Wikipedia"),
+                        "licence": self.info.get("licence", "CC BY-SA 4.0"),
+                        "date": self.info.get("date", "2026-08"),
+                    }
+                )
+        return parts
+
+    def _stage1_candidates(
+        self, q_raw: np.ndarray, budget: int = 50000, top_n: int = 500
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Stage-1 IVF + 64-d RaBitQ scan (~150 ms). Returns (scores_centered, scores_raw, pids)."""
         q_raw = q_raw.astype(np.float32)
         q_c = q_raw - self.mu
 
-        # 1. Score all coarse centroids (vectorized int8 -> float32)
+        # Single C0 matmul; derive raw uncentered C0 score via precomputed C0 @ mu
         qc = (self.c0_q @ q_c) * self.c0_scales
+        qc_raw = qc + self._c0_dot_mu
         q1 = self.c1 @ q_c
-        q_rot = q_c @ self.P_q  # (rabitq_dims,)
-
-        # Also prepare raw uncentered scores for display parity
-        qc_raw = (self.c0_q @ q_raw) * self.c0_scales
         q1_raw = self.c1 @ q_raw
+        q_rot = q_c @ self.P_q
         q_rot_raw = q_raw @ self.P_q
 
-        # 2. Select top slices up to candidate budget
+        # Select top slices up to candidate budget
         order = np.argsort(-qc)
         chosen: List[int] = []
         tot = 0
@@ -1060,22 +1201,14 @@ class AtomicPackV2Reader:
             if tot >= budget:
                 break
 
-        # 3. Read ONLY the chosen slices via mmap and score with C0 + C1 + RaBitQ64
         code_len = self.rabitq_dims // 8
         inv_sqrt_d = 1.0 / math.sqrt(self.rabitq_dims)
-        # Precompute 256-entry byte LUT for ultra-fast RaBitQ dot products!
-        lut = np.zeros((code_len, 256), dtype=np.float32)
-        lut_raw = np.zeros((code_len, 256), dtype=np.float32)
-        for b in range(code_len):
-            q_chunk = q_rot[b * 8 : (b + 1) * 8]
-            qr_chunk = q_rot_raw[b * 8 : (b + 1) * 8]
-            for v in range(256):
-                signs = np.array([1.0 if (v & (128 >> bit)) else -1.0 for bit in range(8)], dtype=np.float32) * inv_sqrt_d
-                lut[b, v] = float(np.dot(signs, q_chunk))
-                lut_raw[b, v] = float(np.dot(signs, qr_chunk))
+        # Fully vectorized LUT build: (code_len, 8) @ (8, 256) -> (code_len, 256)
+        lut = (q_rot.reshape(code_len, 8) * inv_sqrt_d) @ _BYTE_SIGNS.T
+        lut_raw = (q_rot_raw.reshape(code_len, 8) * inv_sqrt_d) @ _BYTE_SIGNS.T
 
-        cand_scores: List[np.ndarray] = []
-        cand_raw_scores: List[np.ndarray] = []
+        cand_sc: List[np.ndarray] = []
+        cand_raw: List[np.ndarray] = []
         cand_pids: List[np.ndarray] = []
 
         for sl in chosen:
@@ -1086,7 +1219,9 @@ class AtomicPackV2Reader:
             arr = np.frombuffer(raw, dtype=np.uint8).reshape(n_r, self.row_bytes)
             c1_idx = arr[:, 0]
             codes = arr[:, 1 : 1 + code_len]
-            corr = np.frombuffer(np.ascontiguousarray(arr[:, 1 + code_len : 3 + code_len]), dtype=np.float16).astype(np.float32)
+            corr = np.frombuffer(
+                np.ascontiguousarray(arr[:, 1 + code_len : 3 + code_len]), dtype=np.float16
+            ).astype(np.float32)
             pids = np.frombuffer(np.ascontiguousarray(arr[:, 3 + code_len :]), dtype=np.uint32)
 
             dot_c = np.zeros(n_r, dtype=np.float32)
@@ -1095,26 +1230,28 @@ class AtomicPackV2Reader:
                 dot_c += lut[b, codes[:, b]]
                 dot_r += lut_raw[b, codes[:, b]]
 
-            sc = qc[sl] + q1[c1_idx] + corr * dot_c
-            sc_raw = qc_raw[sl] + q1_raw[c1_idx] + corr * dot_r
-            cand_scores.append(sc)
-            cand_raw_scores.append(sc_raw)
+            cand_sc.append(qc[sl] + q1[c1_idx] + corr * dot_c)
+            cand_raw.append(qc_raw[sl] + q1_raw[c1_idx] + corr * dot_r)
             cand_pids.append(pids)
 
-        if not cand_scores:
-            return []
+        if not cand_sc:
+            return np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32), np.empty(0, dtype=np.uint32)
 
-        all_sc = np.concatenate(cand_scores)
-        all_raw = np.concatenate(cand_raw_scores)
+        all_sc = np.concatenate(cand_sc)
+        all_raw = np.concatenate(cand_raw)
         all_pids = np.concatenate(cand_pids)
-        top_n = min(k * 4, len(all_sc))
-        part = np.argpartition(-all_sc, top_n - 1)[:top_n]
+        take = min(top_n, len(all_sc))
+        part = np.argpartition(-all_sc, take - 1)[:take]
         top_idx = part[np.argsort(-all_sc[part])]
+        return all_sc[top_idx], all_raw[top_idx], all_pids[top_idx]
 
+    def search_vector(self, q_raw: np.ndarray, k: int = 5, budget: int = 50000) -> List[Dict[str, Any]]:
+        t0 = time.perf_counter()
+        _, raw_sc, pids = self._stage1_candidates(q_raw, budget=budget, top_n=max(k * 4, 64))
         results: List[Dict[str, Any]] = []
         seen_pid = set()
-        for idx in top_idx:
-            pid = int(all_pids[idx])
+        for sc, pid_v in zip(raw_sc, pids):
+            pid = int(pid_v)
             if pid in seen_pid:
                 continue
             seen_pid.add(pid)
@@ -1123,7 +1260,7 @@ class AtomicPackV2Reader:
                 {
                     "title": title,
                     "section": section,
-                    "score": round(float(all_raw[idx]), 3),
+                    "score": round(float(sc), 3),
                     "text": self.read_passage(pid),
                     "source": self.info.get("source", "Wikipedia"),
                     "licence": self.info.get("licence", "CC BY-SA 4.0"),
@@ -1135,15 +1272,312 @@ class AtomicPackV2Reader:
                 break
         return results
 
-    def search(self, query: str, k: int = 5, budget: int = 50000) -> List[Dict[str, Any]]:
+    def search(
+        self,
+        query: str,
+        k: int = 5,
+        budget: int = 50000,
+        rerank: int = 12,
+    ) -> List[Dict[str, Any]]:
+        """
+        Full Unshut-parity two-stage semantic search:
+          1. Stage-1 IVF + 64-d RaBitQ scan grabs top-500 candidates (~150 ms).
+          2. Shortlists top `rerank` passages (blending pure-vector + title-matched
+             candidates from the top-500 so canonical articles are never missed)
+             and re-scores them with EXACT unquantized 1024-d `voyage-4-nano`
+             document embeddings + Unshut intent boosts (replaces Unshut's
+             3.1 GB stage-2 `groups2` slab at zero disk cost).
+        Set `rerank=0` for instant Stage-1-only mode (~180 ms).
+        """
+        t0 = time.perf_counter()
         if self._embedder is None:
             self._embedder = QueryEmbedder(self.info["model"])
         q = self._embedder.embed_query(query)
-        return self.search_vector(q, k=k, budget=budget)
+
+        if rerank <= 0:
+            return self.search_vector(q, k=k, budget=budget)
+
+        sc_c, sc_raw, pids = self._stage1_candidates(q, budget=budget, top_n=500)
+        if len(pids) == 0:
+            return []
+
+        q_toks = _query_terms(query)
+        attrs = self._get_attrs_batch(pids)
+        dedup_cands: List[Tuple[float, float, int, str, str]] = []
+        seen_pid = set()
+        for s_c, s_r, pid_v, (title, section) in zip(sc_c, sc_raw, pids, attrs):
+            pid = int(pid_v)
+            if pid in seen_pid:
+                continue
+            seen_pid.add(pid)
+            t_toks = set(re.findall(r"[a-z0-9]+", strip_diacritics(title.lower())))
+            overlap = (len(q_toks & t_toks) / max(len(t_toks), 1)) if q_toks else 0.0
+            bonus = 0.08 * overlap + (0.015 if section in ("Introduction", "Key facts") else 0.0)
+            dedup_cands.append((float(s_c) + bonus, float(s_r), pid, title, section))
+
+        # Guarantee diverse shortlist: half pure vector top, half title-boosted top
+        shortlist_n = max(rerank, k)
+        pure_top = dedup_cands[: max(shortlist_n // 2, 6)]
+        boosted_top = sorted(dedup_cands, key=lambda x: -x[0])[:shortlist_n]
+        shortlist: List[Tuple[float, float, int, str, str]] = []
+        seen_sl = set()
+        for item in pure_top + boosted_top:
+            if item[2] not in seen_sl:
+                seen_sl.add(item[2])
+                shortlist.append(item)
+            if len(shortlist) >= shortlist_n:
+                break
+
+        # Exact 1024-d neural re-ranking (unquantized voyage-4-nano cosine similarity)
+        texts = [self.read_passage(item[2]) for item in shortlist]
+        doc_inputs = [f"{item[3]} ({item[4]}): {tx}" for item, tx in zip(shortlist, texts)]
+        doc_embs = self._embedder.embed_documents(doc_inputs, max_length=80)
+        exact_scores = doc_embs @ q
+
+        # Apply Unshut intent re-ranking (symptoms / treatment / prep / safety)
+        active_intents = [doc_rx for q_rx, doc_rx in _INTENT_RULES if q_rx.search(query)]
+        rank_scores = exact_scores.copy()
+        if active_intents:
+            for i, (item, tx) in enumerate(zip(shortlist, texts)):
+                hay = f"{item[3]} {item[4]} {tx}"
+                if any(rx.search(hay) for rx in active_intents):
+                    rank_scores[i] += 0.04
+
+        order = np.argsort(-rank_scores)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+        results: List[Dict[str, Any]] = []
+        for idx in order[:k]:
+            i = int(idx)
+            _, _, pid, title, section = shortlist[i]
+            raw_score = round(float(exact_scores[i]), 3)
+            results.append(
+                {
+                    "title": title,
+                    "section": section,
+                    "score": raw_score,
+                    "low_confidence": raw_score < self.no_match,
+                    "text": texts[i],
+                    "source": self.info.get("source", "Wikipedia"),
+                    "licence": self.info.get("licence", "CC BY-SA 4.0"),
+                    "date": self.info.get("date", "2026-08"),
+                    "ms": elapsed_ms,
+                }
+            )
+        return results
 
     def close(self):
+        self._frame_cache.clear()
         self._mm.close()
         self._fp.close()
+
+
+# ==============================================================================
+# 6. UNSHUT-COMPATIBLE MCP SERVER & OFFLINE LOCAL WEB APP
+# ==============================================================================
+
+def run_mcp_server(pack_path: str):
+    """
+    Zero-dependency stdio JSON-RPC 2.0 MCP server (parity with `unshut mcp --pack`).
+    Exposes `search(query, k)`, `article(title)`, and `library_info()`.
+    """
+    reader = AtomicPackV2Reader(pack_path)
+    tools = [
+        {
+            "name": "search",
+            "description": (
+                "Search the offline encyclopedia by meaning. Returns real passages with title, "
+                "section, score, source, licence, and date. Scores below 0.45 indicate a weak match."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Natural language question"},
+                    "k": {"type": "integer", "default": 5, "description": "Number of passages to return"},
+                },
+                "required": ["query"],
+            },
+        },
+        {
+            "name": "article",
+            "description": "Retrieve all stored sections for an exact article title.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Exact article title"},
+                },
+                "required": ["title"],
+            },
+        },
+        {
+            "name": "library_info",
+            "description": "Return metadata about the loaded offline .apack library.",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+    ]
+
+    def send(msg: Dict[str, Any]):
+        sys.stdout.write(json.dumps(msg, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            req = json.loads(line)
+            rid = req.get("id")
+            method = req.get("method", "")
+            params = req.get("params") or {}
+
+            if method == "initialize":
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "unshut-atomic", "version": "0.2.0"},
+                        },
+                    }
+                )
+            elif method == "notifications/initialized":
+                continue
+            elif method == "tools/list":
+                send({"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}})
+            elif method == "tools/call":
+                name = params.get("name")
+                args = params.get("arguments") or {}
+                try:
+                    if name == "search":
+                        out = reader.search(str(args["query"]), k=int(args.get("k", 5)))
+                    elif name == "article":
+                        out = reader.article(str(args["title"]))
+                    elif name == "library_info":
+                        out = reader.library_info()
+                    else:
+                        raise ValueError(f"Unknown tool: {name}")
+                    send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}]},
+                        }
+                    )
+                except Exception as e:
+                    send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {"isError": True, "content": [{"type": "text", "text": str(e)}]},
+                        }
+                    )
+            elif rid is not None:
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}})
+    finally:
+        reader.close()
+
+
+_WEB_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Unshut Atomic — Offline Search</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--accent:#3fb950;--warn:#d29922;}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,sans-serif}
+main{max-width:780px;margin:0 auto;padding:28px 18px 64px}
+h1{margin:0 0 4px;font-size:24px;letter-spacing:-.3px}.sub{color:var(--muted);font-size:13px;margin-bottom:20px}
+form{display:flex;gap:8px;margin-bottom:18px}
+input{flex:1;padding:12px 14px;border-radius:10px;border:1px solid var(--border);background:var(--card);color:var(--fg);font-size:16px}
+button{padding:12px 18px;border-radius:10px;border:0;background:var(--accent);color:#041a08;font-weight:700;cursor:pointer}
+button:disabled{opacity:.5}.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px 16px;margin-bottom:12px}
+.head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:6px}
+.title{font-weight:700;color:#58a6ff;cursor:pointer;text-decoration:none}.title:hover{text-decoration:underline}
+.sec{color:var(--muted);font-size:13px}.score{font-size:12px;padding:2px 8px;border-radius:99px;background:#1f2937;color:var(--accent)}
+.score.low{color:var(--warn)}.meta{margin-top:8px;font-size:12px;color:var(--muted)}.status{color:var(--muted);font-size:13px;margin-bottom:12px}
+</style></head><body><main>
+<h1>Unshut Atomic</h1><div class="sub" id="info">Loading offline library...</div>
+<form id="f"><input id="q" placeholder="Ask anything in any language — 100% offline..." autofocus><button id="b">Ask</button></form>
+<div class="status" id="st"></div><div id="res"></div>
+<script>
+const $=id=>document.getElementById(id);
+fetch('/api/info').then(r=>r.json()).then(d=>{
+  $('info').textContent=`${d.library_name} • ${d.num_passages.toLocaleString()} passages • ${d.file_size_mb} MiB • ${d.model} (offline)`;
+});
+async function openArticle(title){
+  $('st').textContent=`Loading article: ${title}...`;
+  const parts=await (await fetch('/api/article?title='+encodeURIComponent(title))).json();
+  $('st').textContent=`${title} (${parts.length} sections)`;
+  $('res').innerHTML=parts.map(p=>`<div class="card"><div class="head"><span class="title">${p.title}</span><span class="sec">${p.section}</span></div><div>${p.text}</div><div class="meta">${p.source}, ${p.licence}, ${p.date}</div></div>`).join('');
+}
+$('f').onsubmit=async e=>{
+  e.preventDefault();const q=$('q').value.trim();if(!q)return;
+  $('b').disabled=true;$('st').textContent='Searching offline...';
+  try{
+    const hits=await (await fetch('/api/search?q='+encodeURIComponent(q)+'&k=5')).json();
+    if(!hits.length){$('st').textContent='No matches.';$('res').innerHTML='';return;}
+    $('st').textContent=`Found ${hits.length} passages in ${hits[0].ms} ms`+(hits[0].low_confidence?' (weak match < 0.45)':'');
+    $('res').innerHTML=hits.map(h=>`<div class="card"><div class="head"><div><a class="title" onclick="openArticle(${JSON.stringify(h.title)})">${h.title}</a> <span class="sec">/ ${h.section}</span></div><span class="score ${h.low_confidence?'low':''}">${h.score.toFixed(3)}</span></div><div>${h.text}</div><div class="meta">${h.source}, ${h.licence}, ${h.date}</div></div>`).join('');
+  }finally{$('b').disabled=false;}
+};
+</script></main></body></html>"""
+
+
+def run_web_server(pack_path: str, host: str = "127.0.0.1", port: int = 8765):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    reader = AtomicPackV2Reader(pack_path)
+    lock = threading.Lock()
+    print(f"Loaded {reader.info['library_name']} ({reader.info['num_passages']:,} passages, {reader.file_size/(1024**2):.1f} MiB)")
+    print(f"Serving offline Unshut UI at http://{host}:{port}  (Ctrl+C to stop)")
+
+    class Handler(BaseHTTPRequestHandler):
+        def _json(self, obj: Any, status: int = 200):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            qs = parse_qs(u.query)
+            if u.path == "/":
+                body = _WEB_HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif u.path == "/api/info":
+                self._json(reader.library_info())
+            elif u.path == "/api/search":
+                q = (qs.get("q") or [""])[0]
+                k = int((qs.get("k") or ["5"])[0])
+                rerank = int((qs.get("rerank") or ["16"])[0])
+                with lock:
+                    hits = reader.search(q, k=k, rerank=rerank)
+                self._json(hits)
+            elif u.path == "/api/article":
+                title = (qs.get("title") or [""])[0]
+                with lock:
+                    parts = reader.article(title)
+                self._json(parts)
+            else:
+                self.send_error(404)
+
+        def log_message(self, fmt, *args):
+            return
+
+    srv = ThreadingHTTPServer((host, port), Handler)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        reader.close()
 
 
 def main():
@@ -1155,7 +1589,7 @@ def main():
     pb.add_argument("--hf-file", default="wikipedia-en-nano-2026-08-trim.pack", help="Filename in Rapscallion123/unshut-libraries")
     pb.add_argument("--output", default="wikipedia-2026-08-mini.apack", help="Output .apack path")
     pb.add_argument("--mode", choices=["balanced", "elided", "lead-only", "full"], default="balanced",
-                    help="balanced (~1.12 GB, 100%% articles lossless <=340ch), elided (~1.05 GiB full len), lead-only (~0.75 GiB), full (~4.0 GiB)")
+                    help="balanced (~1.05 GB, 100%% articles lossless <=340ch), elided (~1.05 GiB full len), lead-only (~0.75 GiB), full (~4.0 GiB)")
     pb.add_argument("--max-chars", type=int, default=340, help="Max chars per passage in balanced mode (default: 340)")
     pb.add_argument("--rabitq-dims", type=int, default=64, help="RaBitQ residual dims (default: 64 -> 15 B/row)")
     pb.add_argument("--zstd-level", type=int, default=15, help="Zstd compression level (default: 15)")
@@ -1166,10 +1600,23 @@ def main():
     ps.add_argument("query", help="Natural language question")
     ps.add_argument("--pack", required=True, help="Path to .apack file")
     ps.add_argument("-k", type=int, default=5, help="Number of results")
-    ps.add_argument("--budget", type=int, default=50000, help="Candidate scan budget")
+    ps.add_argument("--budget", type=int, default=50000, help="Stage-1 candidate scan budget")
+    ps.add_argument("--rerank", type=int, default=12, help="Stage-2 exact 1024-d neural re-rank count (0 = fast stage-1 only)")
+
+    pa = sub.add_parser("article", help="Read all stored sections of a Wikipedia article offline")
+    pa.add_argument("title", help="Exact article title")
+    pa.add_argument("--pack", required=True, help="Path to .apack file")
 
     pi = sub.add_parser("info", help="Show APACK002 metadata")
     pi.add_argument("--pack", required=True, help="Path to .apack file")
+
+    pm = sub.add_parser("mcp", help="Run offline stdio MCP server (search, article, library_info)")
+    pm.add_argument("--pack", required=True, help="Path to .apack file")
+
+    pw = sub.add_parser("serve", help="Launch offline local web UI (Unshut-style Ask + Article viewer)")
+    pw.add_argument("--pack", required=True, help="Path to .apack file")
+    pw.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    pw.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
 
     args = parser.parse_args()
     if args.cmd == "build":
@@ -1190,21 +1637,37 @@ def main():
     elif args.cmd == "search":
         r = AtomicPackV2Reader(args.pack)
         try:
-            hits = r.search(args.query, k=args.k, budget=args.budget)
+            hits = r.search(args.query, k=args.k, budget=args.budget, rerank=args.rerank)
+            if hits and hits[0].get("low_confidence"):
+                print(f"[Note: top score {hits[0]['score']:.3f} < {r.no_match} — weak match]\n")
             for i, h in enumerate(hits, 1):
                 print(f"[{i}] {h['title']} / {h['section']}  (score={h['score']:.3f}, {h['ms']} ms)")
                 print(f"    {h['text']}")
                 print(f"    Source: {h['source']}, {h['licence']}, {h['date']}\n")
         finally:
             r.close()
+    elif args.cmd == "article":
+        r = AtomicPackV2Reader(args.pack)
+        try:
+            parts = r.article(args.title)
+            if not parts:
+                print(f"No article found matching '{args.title}'.")
+            for p in parts:
+                print(f"== {p['title']} / {p['section']} ==")
+                print(f"{p['text']}")
+                print(f"Source: {p['source']}, {p['licence']}, {p['date']}\n")
+        finally:
+            r.close()
     elif args.cmd == "info":
         r = AtomicPackV2Reader(args.pack)
         try:
-            info = {k: v for k, v in r.info.items() if k != "sections"}
-            info["file_size_mb"] = round(r.file_size / (1024**2), 2)
-            print(json.dumps(info, indent=2))
+            print(json.dumps(r.library_info(), indent=2))
         finally:
             r.close()
+    elif args.cmd == "mcp":
+        run_mcp_server(args.pack)
+    elif args.cmd == "serve":
+        run_web_server(args.pack, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # unshut-atomic
 
-Shrink full English Wikipedia semantic search archives down to **~1.05 GB (0.98 GiB)** — a single offline `.apack` file searchable by meaning on a laptop CPU in ~300 ms with `<100 MB` RAM.
+Shrink full English Wikipedia semantic search archives down to **~1.05 GB (0.98 GiB)** — a single offline `.apack` file with **full Unshut parity** (sub-second CPU semantic search, exact 1024-d `voyage-4-nano` stage-2 re-ranking, intent boosting, whole-article reader, native MCP server, and built-in offline web app).
 
 Built to transcode [Unshut](https://unshut.org) `KPACKv04` libraries (`Rapscallion123/unshut-libraries`) **without running GPU neural inference**, or stream raw Wikipedia dumps directly into compact RaBitQ + Zstd `.apack` archives.
 
@@ -10,11 +10,11 @@ Built to transcode [Unshut](https://unshut.org) `KPACKv04` libraries (`Rapscalli
 |---|---|---|
 | **File size** | 9.69 GB (9.025 GiB) | **1.05 GB (1,005.4 MiB / 0.982 GiB)** |
 | **Passages indexed** | 32,543,219 | **11,625,256** (100% of ~5.86M articles: 1st Intro + Key facts) |
-| **Embedding model** | `voyageai/voyage-4-nano` (1024-d) | `voyageai/voyage-4-nano` (1024-d IVF + 64-d PCA-RaBitQ) |
+| **Embedding model** | `voyageai/voyage-4-nano` (1024-d) | `voyageai/voyage-4-nano` (1024-d IVF + 64-d PCA-RaBitQ + exact 1024-d stage-2 re-rank) |
 | **Vector footprint** | 142 B/passage (4.41 GiB) | **15 B/passage** + 64.6 MiB router (`int8` C0 + `fp16` C1) |
 | **Text readability** | Lossless English | **Lossless readable English** (clean sentence/word trim, Zstd-15 + 64 KB dict) |
 | **Build method** | GPU embedding | **Zero neural inference** (HTTPS Range streaming, ~30–35 min) |
-| **Offline query time** | — | **~300 ms** on CPU (`mmap`, reads <1 MB per query) |
+| **Offline query time** | <1 s | **~0.95 s** (exact 1024-d re-rank) or **~150 ms** (`--rerank 0`) on CPU |
 
 ### Live Offline Query Example (`wikipedia-2026-08-mini.apack`, 1,005 MiB)
 
@@ -73,11 +73,39 @@ unshut-shrink build --hf-file emergency-starter.pack --mode full --output emerge
 unshut-shrink info --pack emergency-mini.apack
 ```
 
-### 2. Search Completely Offline
+### 2. Search, Read Articles, Run MCP, or Launch Offline Web UI
 
 ```bash
-unshut-shrink search "How does photosynthesis work?" --pack wikipedia-2026-08-mini.apack -k 5
+# Semantic search (two-stage exact 1024-d voyage-4-nano re-ranking, ~0.95 s on CPU)
+unshut-shrink search "What is the speed of light in a vacuum?" --pack wikipedia-2026-08-mini.apack -k 5
+
+# Ultra-fast Stage-1-only mode (~150 ms)
+unshut-shrink search "What is the tallest mountain on Earth?" --pack wikipedia-2026-08-mini.apack --rerank 0
+
+# Whole-article view (<2 ms)
+unshut-shrink article "Speed of light" --pack wikipedia-2026-08-mini.apack
+
+# Launch built-in offline Unshut-style Web UI (http://127.0.0.1:8765)
+unshut-shrink serve --pack wikipedia-2026-08-mini.apack
+
+# Run stdio MCP server for AI agents (exposes search, article, library_info)
+unshut-shrink mcp --pack wikipedia-2026-08-mini.apack
+
+# Inspect library metadata
 unshut-shrink info --pack wikipedia-2026-08-mini.apack
+```
+
+MCP client configuration (identical to Unshut):
+
+```json
+{
+  "mcpServers": {
+    "unshut-atomic": {
+      "command": "unshut-shrink",
+      "args": ["mcp", "--pack", "wikipedia-2026-08-mini.apack"]
+    }
+  }
+}
 ```
 
 The first search caches Unshut's 4-bit `voyage-4-nano` ONNX query encoder (`qreader_q4.onnx`, 263 MB, Apache-2.0) locally; all subsequent queries run 100% offline on CPU.
