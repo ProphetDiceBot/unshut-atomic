@@ -1,0 +1,33 @@
+# Compiled / packaged archives & model weights (host via GitHub Releases or Hugging Face Hub)
+*.apack
+*.pack
+*.onnx
+*.safetensors
+*.npy
+*.bin
+*.parquet
+
+# Python build & cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.tmp
+*.log

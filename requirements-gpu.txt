@@ -1,0 +1,5 @@
+-r requirements.txt
+datasets>=2.20
+pyarrow>=16.0
+torch>=2.3
+transformers>=4.44
