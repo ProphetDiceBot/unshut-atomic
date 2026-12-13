@@ -1,6 +1,7 @@
 """Offline unit and round-trip tests for unshut-atomic (APACK001 & APACK002)."""
 
 import json
+import lzma
 import os
 import struct
 import numpy as np
@@ -19,6 +20,7 @@ from unshut_atomic.atomic import decode_front_coded, encode_front_coded
 from unshut_atomic.shrink import (
     MAGIC_V2,
     clean_trim,
+    extract_fact_sentences,
     generate_orthogonal_matrix,
     parse_text_block_records,
     rabitq_encode_residual,
@@ -240,5 +242,135 @@ def test_apack_v2_reader_roundtrip(tmp_path):
         info = reader.library_info()
         assert info["num_passages"] == 4
         assert info["no_match_threshold"] == 0.45
+    finally:
+        reader.close()
+
+
+def test_extract_fact_sentences():
+    body = (
+        "The park is very pretty and visitors enjoy walking around. "
+        "It was declared a local nature reserve in 2013. "
+        "Many trees grow along the gentle hillsides. "
+        'Chiharu Shiota introduced "Dialogue with Absence" in 2010.'
+    )
+    out = extract_fact_sentences(body, max_chars=400)
+    assert "2013" in out
+    assert "Dialogue with Absence" in out
+    assert "pretty" not in out
+    assert extract_fact_sentences("It was a pleasant and calm afternoon with soft clouds.") == ""
+
+
+def test_apack_v2_hybrid_entity_routing_unsorted_and_lzma(tmp_path):
+    """Verifies unsorted group_keys article(), LZMA frames, and hybrid title routing."""
+    rng = np.random.default_rng(99)
+    d, K, n_c1, r_dims = 64, 4, 2, 32
+    # Deliberately out-of-order titles (matching real KPACKv04 block order)
+    passages = [
+        ("James Vernon the Younger", "Introduction", "James Vernon the Younger was an envoy to Denmark from 1702 to 1707."),
+        ("Alexandra Park, London", "Introduction", "Alexandra Park is a 200-acre park in north London."),
+        ("Alexandra Park, London", "Nature", "Alexandra Park was declared a local nature reserve in 2013."),
+        ("Faraday Lectureship Prize", "Recipients", "The 1953 Faraday Lectureship Prize winner was Christopher Kelk Ingold."),
+        ("Randolph College", "Academics", "In 2021 Randolph College adopted the TAKE2 curriculum model."),
+    ]
+    c0 = rng.standard_normal((K, d)).astype(np.float32)
+    c0 /= np.linalg.norm(c0, axis=1, keepdims=True)
+    c0_max = np.maximum(np.max(np.abs(c0), axis=1), 1e-8)
+    c0_scales = (c0_max / 127.0).astype(np.float16)
+    c0_q = np.clip(np.rint(c0 / c0_scales.astype(np.float32)[:, None]), -127, 127).astype(np.int8)
+
+    c1 = np.zeros((n_c1, d), dtype=np.float16)
+    mu = np.zeros(d, dtype=np.float32)
+    rot = generate_orthogonal_matrix(r_dims, seed=2026)
+    P_q = np.zeros((d, r_dims), dtype=np.float16)
+    P_q[:r_dims, :] = rot.astype(np.float16)
+    slice_starts = np.array([0, 2, 3, 4, 5], dtype=np.uint32)
+
+    codes, corr = rabitq_encode_residual(np.zeros((len(passages), r_dims), dtype=np.float32), rot)
+    row_bytes = 1 + (r_dims // 8) + 2 + 4
+    slab = np.zeros((len(passages), row_bytes), dtype=np.uint8)
+    slab[:, 1 : 1 + (r_dims // 8)] = codes
+    slab[:, 1 + (r_dims // 8) : 3 + (r_dims // 8)] = corr.view(np.uint8).reshape(len(passages), 2)
+    slab[:, 3 + (r_dims // 8) :] = np.arange(len(passages), dtype=np.uint32).view(np.uint8).reshape(len(passages), 4)
+
+    raw_frame = bytearray()
+    for _, _, txt in passages:
+        b = txt.encode("utf-8")
+        raw_frame.extend(struct.pack("<H", len(b)))
+        raw_frame.extend(b)
+    cframe = lzma.compress(bytes(raw_frame), format=lzma.FORMAT_XZ)
+    fidx = struct.pack("<2Q", 0, len(cframe))
+
+    gkeys = [f"{t}\x1f{s}" for t, s, _ in passages]
+    fc_keys = shrink_encode_front_coded(gkeys)
+    macro_blob = CorpusMacroCodec([]).serialize()
+    rle = b"".join(struct.pack("<H", 1) for _ in passages)
+    raw_meta = struct.pack("<II", len(fc_keys), len(macro_blob)) + fc_keys + macro_blob + rle
+    meta_blob = zstd.ZstdCompressor(level=3).compress(raw_meta)
+
+    blobs = [
+        ("c0_q", c0_q.tobytes()),
+        ("c0_scales", c0_scales.tobytes()),
+        ("c1", c1.tobytes()),
+        ("pq", P_q.tobytes()),
+        ("mu", mu.tobytes()),
+        ("slice_starts", slice_starts.tobytes()),
+        ("slab", slab.tobytes()),
+        ("dict", b""),
+        ("meta", meta_blob),
+        ("frame_idx", fidx),
+        ("frames", cframe),
+    ]
+    sections = {}
+    cur = len(MAGIC_V2)
+    for name, b in blobs:
+        sections[name] = [cur, len(b)]
+        cur += len(b)
+
+    footer = json.dumps(
+        {
+            "format": "apack-v2-ivf-rabitq",
+            "library_name": "Synthetic LZMA V2",
+            "model": "voyageai/voyage-4-nano",
+            "dims": d,
+            "K": K,
+            "n_c1": n_c1,
+            "rabitq_dims": r_dims,
+            "row_bytes": row_bytes,
+            "num_passages": len(passages),
+            "num_indexed": len(passages),
+            "num_groups": len(passages),
+            "passages_per_frame": 512,
+            "num_frames": 1,
+            "elided": False,
+            "mode": "facts",
+            "frame_codec": "lzma",
+            "max_chars": 1200,
+            "source": "Wikipedia",
+            "licence": "CC BY-SA 4.0",
+            "date": "2026-08",
+            "sections": sections,
+        }
+    ).encode("utf-8")
+
+    pack_path = str(tmp_path / "test_v2_lzma.apack")
+    with open(pack_path, "wb") as f:
+        f.write(MAGIC_V2)
+        for _, b in blobs:
+            f.write(b)
+        f.write(footer)
+        f.write(struct.pack("<Q", len(footer)))
+
+    reader = AtomicPackV2Reader(pack_path)
+    try:
+        # Unsorted article() lookup finds both sections in LZMA frame
+        art = reader.article("Alexandra Park, London")
+        assert len(art) == 2
+        assert "2013" in art[1]["text"]
+
+        # Hybrid entity router finds exact & prefix titles directly from natural-language questions
+        assert 0 in reader._match_query_title_pids("First year James Vernon the Younger was envoy to Denmark?")
+        assert 2 in reader._match_query_title_pids("Year Alexandra Park was declared a local nature reserve?")
+        assert 3 in reader._match_query_title_pids("Surname of the 1953 Faraday Lectureship winner?")
+        assert 4 in reader._match_query_title_pids("Randolph College's new 2021 curriculum model?")
     finally:
         reader.close()

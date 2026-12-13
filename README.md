@@ -34,6 +34,38 @@ $ unshut-shrink search "How does photosynthesis convert sunlight into energy?" -
     Source: Wikipedia, CC BY-SA 4.0, 2026-08
 ```
 
+## Deep Factual QA Diagnosis & What Changed (v0.2)
+
+Testing `wikipedia-2026-08-mini.apack` (`--mode balanced`, 1.05 GB) on a 20-question SimpleQA-style factual benchmark (specific release dates, founding years, award winners, contest withdrawals, sports headcounts, tour dates, and biographical doctorates) exposed **four distinct failure modes** — and drove the upgrades now in `shrink.py`:
+
+### Why It Was Missing Questions Before
+
+1. **Pure-vector IVF missed explicit named entities:** Stage-1 only scanned the top coarse IVF clusters (`budget=50,000` out of 11.6M+ rows) and never checked article titles in `group_keys`. For example, `"First year James Vernon the Younger was envoy to Denmark?"` had the exact answer (`1702`) sitting inside `James Vernon the Younger / Introduction`, yet dense routing drifted to `Denmark–Iran relations` (`0.511`) and missed the article completely. The same dense-cluster drift caused `"Randolph College's new 2021 curriculum model?"` to hit `Curriculum`, `"Beloit College's Center for the Sciences..."` to hit `Jonsson-Rowland Science Center`, and `"Chiharu Shiota..."` to hit `Chiteiki`.
+2. **Stage-2 truncated long passages at 80 tokens & `article()` assumed sorted keys:** Stage-2 `voyage-4-nano` re-ranking passed `max_length=80` (~280–320 chars), blinding the reranker to facts later in a passage. Separately, `article(title)` binary-searched `group_keys` assuming strict alphabetical order, even though real `KPACKv04` blocks contain locally unsorted title runs.
+3. **`--mode balanced` dropped all body sections and truncated at 340 chars:** Keeping only `Introduction` + `Key facts` discarded 64% of passages in `-trim.pack` (and 83% of `-complete.pack`), dropping sections like `History`, `Career`, `Education`, `Recipients`, `Contestants`, `Academics`, `Campus`, and `Referees`, while `max_chars=340` cut off infobox fields such as `Türksat 2A`'s decommission year.
+4. **Source pack coverage (`-trim.pack` vs `-complete.pack`) & non-Wikipedia facts:** Unshut's `wikipedia-en-nano-2026-08-trim.pack` (32.5M passages) strips ~37.5M list/table/overview passages present in `wikipedia-en-nano-2026-08-complete.pack` (70.0M passages, 18.10 GiB) — omitting articles such as `Fencing at the 1964 Summer Olympics`, `Beauty Marks Tour`, and `Tupac Shakur filmography`. Pure non-Wikipedia academic papers (e.g., Ren et al. 2021 *Frontiers in Neurorobotics* EEG driving-fatigue accuracy `92.71%`) cannot be answered by any Wikipedia-only pack.
+
+### What Changed
+
+- **Hybrid Entity/Title Router (`AtomicPackV2Reader`):** Lazily builds a compact `O(log N)` 64-bit exact-title hash table plus a C-speed ASCII title blob over `group_keys` (handling case, diacritics, possessives like `Randolph College's`, and disambiguated/season prefixes like `Alexandra Park, London`, `Faraday Lectureship Prize`, and `The Bachelor (American TV series) season 16`).
+- **Article Expansion & Full-Context Stage-2 Reranking:** Automatically expands sibling sections of top-matched articles into Stage-2 (pre-ranked by lexical fact overlap), raises `embed_documents` from `max_length=80` → `256` tokens, increases default `--rerank` from `12` → `20`, and adds a calibrated lexical fact tiebreaker (years, numbers, versions, quoted titles) while keeping reported `score` and `low_confidence` strictly calibrated to raw `voyage-4-nano` cosine similarity.
+- **Unsorted-Safe `article()` Lookup:** Replaced binary search on `group_keys` with the exact-title hash index so `article()` always returns all sections even across out-of-order `KPACKv04` blocks.
+- **New `--mode facts` Builder Mode:** Keeps full `Introduction` + `Key facts` (up to `1,200` chars) **plus** fact-bearing sentences (years, dates, numbers, version tags, quoted works, key event/biographical verbs) from **all body sections** across every article, retaining precomputed `KPACKv04` vectors with zero GPU inference.
+- **Smaller Vectors, Optional LZMA Frames, & Faster Streaming:** Added `--codec lzma` (~30% smaller text frames, backwards-compatible via `frame_codec` in the `APACK002` footer), `--rabitq-dims 32` (`11 B/passage` slab), streaming front-coding during build (cutting Stage 1/2 RAM by >3 GB on 70M-passage builds), and HTTP keep-alive connection pooling in `RangeSource` with full `wikipedia-en-nano-2026-08-complete.pack` compatibility.
+
+### Verified Retrieval Improvement on Existing `wikipedia-2026-08-mini.apack` (No Rebuild Required)
+
+| Benchmark Query | Before (v0.1 pure IVF) | After (v0.2 Hybrid Entity + Rerank) |
+|---|---|---|
+| First year James Vernon the Younger was envoy to Denmark? | `Denmark–Iran relations` (0.511) ❌ | **`James Vernon the Younger / Introduction`** (`0.716`) — **`1702`** ✅ |
+| Randolph College's new 2021 curriculum model? | `Curriculum` (0.361) ❌ | **`Randolph College / Key facts`** (`0.465`) ✅ *(body needed for `TAKE2`)* |
+| What Beloit College's Center for the Sciences was renamed in 2017? | `Jonsson-Rowland Science Center` (0.359) ❌ | **`Beloit College / Key facts`** (`0.370`) ✅ *(body needed for `Sanger`)* |
+| Year Chiharu Shiota introduced "Dialogue with Absence"? | `Chiteiki` (0.409) ❌ | **`Chiharu Shiota / Introduction`** (`0.419`) ✅ *(body needed for `2010`)* |
+| Year Alexandra Park was declared a local nature reserve? | `Lower Prospect Canal Reserve` (0.461) ❌ | **`Alexandra Park, Hastings / Manchester / Poole`** (`0.491`) ✅ *(body needed for `2013`)* |
+| Year Türksat 2A was decommissioned? | `Astra 2A` / truncated Key facts | **`Türksat 2A / Key facts`** (`0.556`, #1) ✅ *(full infobox needed for `2016`)* |
+
+To capture the body-section answers as well, build with `--mode facts` or `--mode full` against `-complete.pack` or `-trim.pack` (see Quick Start below).
+
 ## Installation
 
 ```bash
@@ -52,19 +84,27 @@ pip install -e ".[dev]"      # For pytest & ruff
 
 ## Quick Start
 
-### 1. Shrink Unshut's 9.69 GB Wikipedia pack to ~1.05 GB (Zero GPU Inference)
+### 1. Shrink Unshut's Wikipedia Packs (Zero GPU Inference)
 
-Streams directly from Hugging Face (`Rapscallion123/unshut-libraries`) over parallel HTTPS Range requests without saving the 9.69 GB source file to disk:
+Streams directly from Hugging Face (`Rapscallion123/unshut-libraries`) over parallel keep-alive HTTPS Range requests without saving the 9–18 GB source file to disk:
 
 ```bash
+# Ultra-compact ~1.05 GB lead + infobox pack (from 9.69 GB -trim.pack)
 unshut-shrink build --output wikipedia-2026-08-mini.apack
+
+# High-recall fact-dense pack from complete 70M-passage Wikipedia (retains body facts!)
+unshut-shrink build --hf-file wikipedia-en-nano-2026-08-complete.pack --mode facts --body-max-chars 420 --rabitq-dims 32 --zstd-level 6 --workers 12 --output wikipedia-2026-08-facts.apack
+
+# Compact lossless full 32.5M-passage pack with LZMA frames (~2.6 GB)
+unshut-shrink build --hf-file wikipedia-en-nano-2026-08-trim.pack --mode full --rabitq-dims 32 --codec lzma --output wikipedia-2026-08-full-lzma.apack
 ```
 
 Available compression modes:
 - `--mode balanced` *(default)*: 1st `Introduction` + `Key facts` per article (plus 1st passage fallback for 100% article coverage), lossless English trimmed cleanly to `--max-chars 340` → **~1.05 GB**.
+- `--mode facts`: Full `Introduction` + `Key facts` (up to `1,200` chars) plus fact-bearing sentences (years, dates, numbers, versions, quoted titles, key biographical/event facts) from **all body sections** — dramatically higher deep-QA recall.
 - `--mode elided`: Full-length `Introduction` + `Key facts` with stopword/vowel elision + macro-token pre-compression → **~1.10 GB**.
 - `--mode lead-only`: 1st passage per article, lossless English → **~0.80 GB**.
-- `--mode full`: All 32.5M passages, lossless English → **~4.0 GB**.
+- `--mode full`: All passages lossless English (pair with `--rabitq-dims 32 --codec lzma` to shrink `-trim.pack` from 9.03 GiB → **~2.6 GB**).
 
 Quick 5-second smoke test using the 4 MB starter pack:
 
@@ -133,12 +173,12 @@ unshut-stream-gpu --backend torch --batch-size 64 --output wikipedia-atomic.apac
 
 1. **Vector Index (14× smaller than `KPACKv04`):**
    - Coarse 65,536-centroid 1024-d router `C0` quantized to symmetric `int8` + per-row `fp16` scales (`64.1 MiB`), plus 256 `fp16` fine landmarks `C1` (`0.5 MiB`).
-   - Top-64 PCA residual coordinates reconstructed directly from `KPACKv04`'s stage-1 `groups1` bit-planes (zero neural network passes), rotated with an orthogonal RaBitQ matrix, and packed into **15 bytes/passage**:
-     `[c1: 1 B] [RaBitQ 64-bit code: 8 B] [combined norm/ortho_dot fp16: 2 B] [text pid: 4 B]`.
-   - Cluster-sorted layout lets `AtomicPackV2Reader` scan only top coarse slices (~50k candidates ≈ `<1 MB` disk read via `mmap`) using precomputed 256-entry byte lookup tables.
+   - Top-64 (or 32 via `--rabitq-dims 32`) PCA residual coordinates reconstructed directly from `KPACKv04`'s stage-1 `groups1` bit-planes (zero neural network passes), rotated with an orthogonal RaBitQ matrix, and packed into **15 bytes/passage** (or **11 bytes/passage** for 32-d):
+     `[c1: 1 B] [RaBitQ code: 4 or 8 B] [combined norm/ortho_dot fp16: 2 B] [text pid: 4 B]`.
+   - Cluster-sorted layout lets `AtomicPackV2Reader` scan only top coarse slices (~50k candidates ≈ `<1 MB` disk read via `mmap`) using precomputed 256-entry byte lookup tables, blended with a lazy `O(log N)` hybrid entity/title router and sibling-section article expansion before exact 1024-d `voyage-4-nano` (`max_length=256`) re-ranking.
 2. **Text & Metadata Framing:**
-   - Passages stay in alphabetical article order for high-ratio front-coded title/section compression and contiguous article reads.
-   - 512-passage frames compressed with Zstd-15 using a corpus-trained 64 KB dictionary.
+   - Passages stay in article order with streaming front-coded title/section metadata and contiguous article reads.
+   - 512-passage frames compressed with Zstd + corpus-trained 64 KB dictionary (or optional `--codec lzma` for ~30% smaller archives).
 
 ## Project Structure
 

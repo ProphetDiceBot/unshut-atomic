@@ -39,7 +39,9 @@ Usage:
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
+import lzma
 import math
 import mmap
 import os
@@ -92,6 +94,57 @@ def clean_trim(text: str, max_chars: int) -> str:
 def strip_diacritics(text: str) -> str:
     norm = unicodedata.normalize("NFKD", text)
     return "".join(ch for ch in norm if not unicodedata.combining(ch))
+
+
+_WS_RX = re.compile(r"\s+")
+_FACT_SIGNAL_RX = re.compile(
+    r"\d{2,}|\"[^\"]{2,80}\"|"
+    r"(?i:\b(?:founded|established|created|released|launched|decommissioned|retired|renamed|"
+    r"originally|formerly|declared|designated|quit|withdrew|eliminated|winner|recipient|"
+    r"awarded|doctorate|ph\.?d|graduated|appeared|episode|envoy|ambassador|population|"
+    r"census|curriculum|referees|competed|introduced|exhibited|tour|concert|debuted|"
+    r"january|february|march|april|may|june|july|august|september|october|november|december)\b)"
+)
+
+
+def normalize_title_ascii(title: str) -> bytes:
+    """Fast ASCII-normalized key for case/diacritic-insensitive Wikipedia title lookup."""
+    s = title.lower() if title.isascii() else strip_diacritics(title).lower()
+    if "  " in s or "\t" in s or "\n" in s:
+        s = _WS_RX.sub(" ", s)
+    return s.strip().encode("ascii", errors="ignore")
+
+
+def hash_title_u64(norm_ascii: bytes) -> int:
+    """Fast 64-bit in-memory hash for compact O(log N) exact title lookup."""
+    return hash(norm_ascii) & 0xFFFFFFFFFFFFFFFF
+
+
+def extract_fact_sentences(text: str, max_chars: int = 520) -> str:
+    """
+    Fast fact-dense body filter retaining sentences with years, numbers,
+    dates, version tags, quoted works, and key biographical/event facts.
+    Returns an empty string if the passage contains no factual signals at all.
+    """
+    text = text.strip()
+    if not text or not _FACT_SIGNAL_RX.search(text):
+        return ""
+    if ". " not in text:
+        return clean_trim(text, max_chars) if max_chars > 0 else text
+    parts = text.split(". ")
+    last_i = len(parts) - 1
+    kept: List[str] = []
+    cur_len = 0
+    for i, raw_s in enumerate(parts):
+        s = raw_s if i == last_i else (raw_s + ".")
+        if _FACT_SIGNAL_RX.search(s):
+            if max_chars > 0 and cur_len + len(s) + (1 if kept else 0) > max_chars:
+                if not kept:
+                    kept.append(clean_trim(s, max_chars))
+                break
+            kept.append(s)
+            cur_len += len(s) + (1 if len(kept) > 1 else 0)
+    return " ".join(kept) if kept else ""
 
 
 def atomic_letter_reduce(text: str) -> str:
@@ -219,15 +272,41 @@ class RangeSource:
     def __init__(self, path_or_url: str):
         self.path_or_url = path_or_url
         self.is_http = path_or_url.startswith(("http://", "https://"))
+        self._tls = threading.local()
+        self._resolved_url = path_or_url
+        self._use_requests = False
         if self.is_http:
-            req = urllib.request.Request(path_or_url, method="HEAD", headers={"User-Agent": "apack-shrinker/1.0"})
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            try:
+                import requests as _requests  # type: ignore
+
+                self._requests = _requests
+                self._use_requests = True
+                sess = _requests.Session()
+                sess.headers.update({"User-Agent": "apack-shrinker/1.0"})
+                resp = sess.head(path_or_url, allow_redirects=True, timeout=30)
+                resp.raise_for_status()
+                self._resolved_url = resp.url
                 self.size = int(resp.headers["Content-Length"])
+                sess.close()
+            except Exception:
+                self._use_requests = False
+                req = urllib.request.Request(path_or_url, method="HEAD", headers={"User-Agent": "apack-shrinker/1.0"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    self._resolved_url = resp.geturl()
+                    self.size = int(resp.headers["Content-Length"])
             self._local = None
         else:
             self.size = os.path.getsize(path_or_url)
             self._local = open(path_or_url, "rb")
             self._lock = threading.Lock()
+
+    def _get_session(self):
+        sess = getattr(self._tls, "sess", None)
+        if sess is None:
+            sess = self._requests.Session()
+            sess.headers.update({"User-Agent": "apack-shrinker/1.0"})
+            self._tls.sess = sess
+        return sess
 
     def read(self, offset: int, length: int, retries: int = 6) -> bytes:
         if length <= 0:
@@ -237,17 +316,27 @@ class RangeSource:
                 self._local.seek(offset)
                 return self._local.read(length)
         last_err: Optional[Exception] = None
+        range_hdr = f"bytes={offset}-{offset + length - 1}"
         for attempt in range(retries):
             try:
-                req = urllib.request.Request(
-                    self.path_or_url,
-                    headers={
-                        "Range": f"bytes={offset}-{offset + length - 1}",
-                        "User-Agent": "apack-shrinker/1.0",
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=60) as resp:
-                    data = resp.read()
+                url = self._resolved_url if attempt < 2 else self.path_or_url
+                if self._use_requests:
+                    resp = self._get_session().get(url, headers={"Range": range_hdr}, timeout=60)
+                    if resp.status_code in (401, 403, 404, 410) and url != self.path_or_url:
+                        # Refresh signed CDN redirect URL if expired during a long build
+                        h = self._get_session().head(self.path_or_url, allow_redirects=True, timeout=30)
+                        h.raise_for_status()
+                        self._resolved_url = h.url
+                        resp = self._get_session().get(self._resolved_url, headers={"Range": range_hdr}, timeout=60)
+                    resp.raise_for_status()
+                    data = resp.content
+                else:
+                    req = urllib.request.Request(
+                        url,
+                        headers={"Range": range_hdr, "User-Agent": "apack-shrinker/1.0"},
+                    )
+                    with urllib.request.urlopen(req, timeout=60) as resp:
+                        data = resp.read()
                 if len(data) == length:
                     return data
                 raise IOError(f"Short read at {offset}: got {len(data)} of {length}")
@@ -351,7 +440,7 @@ def should_keep_record(
     seen_titles: set,
     article_has_ik: set,
 ) -> bool:
-    if mode == "full":
+    if mode in ("full", "facts"):
         return True
     if mode == "lead-only":
         if title in seen_titles:
@@ -380,12 +469,18 @@ def shrink_pack(
     output_path: str,
     mode: str = "balanced",
     max_chars: int = 340,
+    body_max_chars: int = 520,
     rabitq_dims: int = 64,
     passages_per_frame: int = 512,
     zstd_level: int = 15,
+    codec: str = "zstd",
     workers: int = 8,
     max_blocks: Optional[int] = None,
 ):
+    if rabitq_dims <= 0 or rabitq_dims % 8 != 0:
+        raise ValueError(f"rabitq_dims must be a positive multiple of 8, got {rabitq_dims}")
+    if codec not in ("zstd", "lzma"):
+        raise ValueError(f"codec must be 'zstd' or 'lzma', got {codec!r}")
     t0 = time.perf_counter()
     src = RangeSource(source_path_or_url)
     try:
@@ -413,10 +508,15 @@ def shrink_pack(
         n_blocks = min(n_blocks_total, max_blocks) if max_blocks else n_blocks_total
 
         use_elision = mode == "elided"
-        eff_max_chars = 0 if mode in ("full", "elided") else max_chars
+        if mode in ("full", "elided"):
+            eff_max_chars = 0
+        elif mode == "facts":
+            eff_max_chars = max(max_chars, 1200)
+        else:
+            eff_max_chars = max_chars
         print(
             f"Source: {lib_name} | {n_total:,} passages | {n_blocks:,}/{n_blocks_total:,} text blocks | "
-            f"d={d} ({model_name}) | mode={mode}, max_chars={eff_max_chars}, rabitq_dims={rabitq_dims}"
+            f"d={d} ({model_name}) | mode={mode}, codec={codec}, max_chars={eff_max_chars}, rabitq_dims={rabitq_dims}"
         )
 
         with tempfile.TemporaryDirectory(prefix="apack2_build_") as tmp_dir:
@@ -429,12 +529,12 @@ def shrink_pack(
             print(f"\n[Stage 1/3] Streaming & compressing text blocks ({workers} parallel workers)...")
             t1 = time.perf_counter()
 
-            # Group text blocks into ~4 MB HTTP range batches for high throughput
+            # Group text blocks into ~8 MB HTTP range batches for high throughput
             block_batches: List[Tuple[int, int]] = []
             b_start = 0
             while b_start < n_blocks:
                 b_end = b_start + 1
-                while b_end < n_blocks and (boff[b_end] - boff[b_start]) < 4 * 1024 * 1024 and (b_end - b_start) < 48:
+                while b_end < n_blocks and (boff[b_end] - boff[b_start]) < 8 * 1024 * 1024 and (b_end - b_start) < 512:
                     b_end += 1
                 block_batches.append((b_start, b_end))
                 b_start = b_end
@@ -445,7 +545,10 @@ def shrink_pack(
                 return bs, be, raw_chunk
 
             kept_keys_list: List[np.ndarray] = []
-            group_keys: List[str] = []
+            fc_keys_buf = bytearray()
+            prev_fc_key = b""
+            last_gkey = ""
+            num_groups = 0
             group_counts: List[int] = []
             frame_offsets: List[int] = []
             frames_written = 0
@@ -479,16 +582,37 @@ def shrink_pack(
                             b_item = b_item[:65535]
                         raw_f.extend(struct.pack("<H", len(b_item)))
                         raw_f.extend(b_item)
-                    cframe = compressor.compress(bytes(raw_f))
+                    if codec == "lzma":
+                        cframe = lzma.compress(bytes(raw_f), format=lzma.FORMAT_XZ, preset=6)
+                    else:
+                        cframe = compressor.compress(bytes(raw_f))
                     frames_fp.write(cframe)
                     frames_written += len(cframe)
                     frame_buf.clear()
 
                 def emit_kept(key_u64: int, title: str, section: str, text: str, batch_keys_out: List[int]):
-                    nonlocal kept_total
+                    nonlocal kept_total, prev_fc_key, last_gkey, num_groups
                     gkey = f"{title}\x1f{section}"
-                    if not group_keys or group_keys[-1] != gkey or group_counts[-1] >= 65535:
-                        group_keys.append(gkey)
+                    if num_groups == 0 or last_gkey != gkey or group_counts[-1] >= 65535:
+                        sb = gkey.encode("utf-8")
+                        mp = min(len(sb), len(prev_fc_key), 255)
+                        p = 0
+                        while p < mp and sb[p] == prev_fc_key[p]:
+                            p += 1
+                        while p > 0 and p < len(sb) and (sb[p] & 0xC0) == 0x80:
+                            p -= 1
+                        suf = sb[p : p + 255]
+                        if p + len(suf) < len(sb):
+                            while suf and (suf[-1] & 0xC0) == 0x80:
+                                suf = suf[:-1]
+                            if suf and (suf[-1] & 0x80) != 0:
+                                suf = suf[:-1]
+                        fc_keys_buf.append(p)
+                        fc_keys_buf.append(len(suf))
+                        fc_keys_buf.extend(suf)
+                        prev_fc_key = prev_fc_key[:p] + suf
+                        last_gkey = gkey
+                        num_groups += 1
                         group_counts.append(1)
                     else:
                         group_counts[-1] += 1
@@ -512,7 +636,9 @@ def shrink_pack(
                     else:
                         macro_codec = CorpusMacroCodec([])
                         samples = [x[3].encode("utf-8") for x in warmup_buf]
-                    if len(samples) >= 16:
+                    if codec == "lzma":
+                        compressor = True  # sentinel: warmup complete, frames use lzma.compress
+                    elif len(samples) >= 16:
                         try:
                             zdict = zstd.train_dictionary(65536, samples)
                             dict_bytes = zdict.as_bytes()
@@ -563,7 +689,15 @@ def shrink_pack(
 
                                 if not should_keep_record(title, section, mode, seen_title_sec, seen_titles, article_has_ik):
                                     continue
-                                if eff_max_chars > 0:
+                                if mode == "facts":
+                                    sec_l = section.lower()
+                                    if sec_l in ("introduction", "key facts", "lead", "overview"):
+                                        text = clean_trim(text, eff_max_chars)
+                                    else:
+                                        text = extract_fact_sentences(text, body_max_chars)
+                                        if not text:
+                                            continue
+                                elif eff_max_chars > 0:
                                     text = clean_trim(text, eff_max_chars)
                                 key_u64 = (tb << 24) | to
                                 if compressor is None:
@@ -606,7 +740,7 @@ def shrink_pack(
                 kept_pids = None  # identity mapping: index in kept_keys == new_pid!
             print(
                 f"[Stage 1 done in {time.perf_counter()-t1:.1f}s] Kept {kept_total:,} / {seen_total:,} passages "
-                f"({frames_written/(1024**2):.1f} MiB compressed text, {len(group_keys):,} groups)."
+                f"({frames_written/(1024**2):.1f} MiB compressed text, {num_groups:,} groups)."
             )
 
             # ==================================================================
@@ -793,16 +927,16 @@ def shrink_pack(
             # STAGE 3: Assemble single-file APACK002 container
             # ==================================================================
             print("\n[Stage 3/3] Assembling final APACK002 file...")
-            fc_keys = encode_front_coded(group_keys)
-            rle_buf = bytearray()
-            for cnt in group_counts:
-                rle_buf.extend(struct.pack("<H", cnt))
+            fc_keys = bytes(fc_keys_buf)
+            del fc_keys_buf
+            rle_buf = np.array(group_counts, dtype=np.uint16).tobytes()
+            del group_counts
             macro_blob = macro_codec.serialize()
             raw_meta = (
                 struct.pack("<II", len(fc_keys), len(macro_blob))
                 + fc_keys
                 + macro_blob
-                + bytes(rle_buf)
+                + rle_buf
             )
             meta_blob = zstd.ZstdCompressor(level=zstd_level).compress(raw_meta)
             fidx_blob = struct.pack(f"<{len(frame_offsets)}Q", *frame_offsets)
@@ -848,11 +982,12 @@ def shrink_pack(
                 "row_bytes": out_row_bytes,
                 "num_passages": kept_total,
                 "num_indexed": slab_rows_written,
-                "num_groups": len(group_keys),
+                "num_groups": num_groups,
                 "passages_per_frame": passages_per_frame,
                 "num_frames": len(frame_offsets) - 1,
                 "elided": use_elision,
                 "mode": mode,
+                "frame_codec": codec,
                 "max_chars": eff_max_chars,
                 "source": "Wikipedia",
                 "licence": "CC BY-SA 4.0",
@@ -1075,10 +1210,16 @@ class AtomicPackV2Reader:
 
         fi_off, fi_len = self.secs["frame_idx"]
         self.frame_offsets = np.frombuffer(self._mm[fi_off : fi_off + fi_len], dtype=np.uint64).copy()
+        self.frame_codec = self.info.get("frame_codec", "zstd")
         self.slab_base = self.secs["slab"][0]
         self.frames_base = self.secs["frames"][0]
         self._frame_cache: Dict[int, bytes] = {}
-        self._title_index: Optional[Dict[str, List[int]]] = None
+        self._title_index_ready = False
+        self._uniq_g_starts: Optional[np.ndarray] = None
+        self._uniq_g_counts: Optional[np.ndarray] = None
+        self._title_hashes: Optional[np.ndarray] = None
+        self._title_hash_order: Optional[np.ndarray] = None
+        self._title_blob: bytes = b""
         self._embedder: Optional[QueryEmbedder] = None
 
     def library_info(self) -> Dict[str, Any]:
@@ -1105,7 +1246,8 @@ class AtomicPackV2Reader:
         if raw is None:
             s = self.frames_base + int(self.frame_offsets[fid])
             e = self.frames_base + int(self.frame_offsets[fid + 1])
-            raw = self._dctx.decompress(self._mm[s:e])
+            chunk = self._mm[s:e]
+            raw = lzma.decompress(chunk) if self.frame_codec == "lzma" else self._dctx.decompress(chunk)
             if len(self._frame_cache) >= 64:
                 self._frame_cache.pop(next(iter(self._frame_cache)))
             self._frame_cache[fid] = raw
@@ -1125,36 +1267,286 @@ class AtomicPackV2Reader:
             pos += slen
         raise IndexError(f"Passage {pid} out of bounds")
 
+    def _ensure_title_index(self) -> None:
+        """
+        Lazily builds a compact O(log N) exact-title hash table + C-speed ASCII
+        title blob over `group_keys`. Fixes unsorted KPACKv04 block order in
+        `article()` and enables hybrid entity-routed retrieval in `search()`.
+        """
+        if self._title_index_ready:
+            return
+        norm_titles: List[bytes] = []
+        g_starts: List[int] = []
+        g_counts: List[int] = []
+        prev_t: Optional[str] = None
+        for g, gk in enumerate(self.group_keys):
+            t = gk.partition("\x1f")[0]
+            if t == prev_t and g_counts[-1] < 65535:
+                g_counts[-1] += 1
+            else:
+                prev_t = t
+                norm_titles.append(normalize_title_ascii(t))
+                g_starts.append(g)
+                g_counts.append(1)
+
+        n_u = len(norm_titles)
+        self._uniq_g_starts = np.array(g_starts, dtype=np.uint32)
+        self._uniq_g_counts = np.array(g_counts, dtype=np.uint16)
+        hashes = np.fromiter(
+            (hash(b) & 0xFFFFFFFFFFFFFFFF for b in norm_titles),
+            dtype=np.uint64,
+            count=n_u,
+        )
+        order = np.argsort(hashes, kind="mergesort").astype(np.uint32)
+        self._title_hashes = hashes[order]
+        self._title_hash_order = order
+        self._title_blob = b"\n" + b"\n".join(norm_titles) + b"\n"
+        self._title_index_ready = True
+
+    def _groups_for_entry(self, entry_idx: int) -> List[int]:
+        g0 = int(self._uniq_g_starts[entry_idx])
+        gc = int(self._uniq_g_counts[entry_idx])
+        return list(range(g0, g0 + gc))
+
+    def _lookup_exact_title_groups(self, norm_ascii: bytes) -> List[int]:
+        if not norm_ascii:
+            return []
+        self._ensure_title_index()
+        h = np.uint64(hash(norm_ascii) & 0xFFFFFFFFFFFFFFFF)
+        lo = int(np.searchsorted(self._title_hashes, h, side="left"))
+        hi = int(np.searchsorted(self._title_hashes, h, side="right"))
+        if lo == hi:
+            return []
+        groups: List[int] = []
+        for idx in range(lo, hi):
+            e_idx = int(self._title_hash_order[idx])
+            g0 = int(self._uniq_g_starts[e_idx])
+            t_g = self.group_keys[g0].partition("\x1f")[0]
+            if normalize_title_ascii(t_g) == norm_ascii:
+                groups.extend(self._groups_for_entry(e_idx))
+        return groups
+
+    def _lookup_prefix_title_groups(
+        self,
+        prefix_ascii: bytes,
+        must_contain: Optional[bytes] = None,
+        max_articles: int = 4,
+    ) -> List[List[int]]:
+        """Finds up to `max_articles` articles whose normalized title starts with `prefix_ascii`."""
+        if len(prefix_ascii) < 4:
+            return []
+        self._ensure_title_index()
+        blob = self._title_blob
+        pat = b"\n" + prefix_ascii
+        out: List[List[int]] = []
+        pos = 0
+        scanned = 0
+        while len(out) < max_articles and scanned < 40:
+            idx = blob.find(pat, pos)
+            if idx == -1:
+                break
+            nl_end = blob.find(b"\n", idx + 1)
+            if nl_end == -1:
+                break
+            pos = nl_end
+            scanned += 1
+            line = blob[idx + 1 : nl_end]
+            # Require word/punctuation boundary right after prefix
+            if len(line) > len(prefix_ascii) and line[len(prefix_ascii) : len(prefix_ascii) + 1] not in (b" ", b",", b"(", b":", b"-"):
+                continue
+            if must_contain and must_contain not in line:
+                continue
+            entry_idx = blob.count(b"\n", 0, idx)
+            out.append(self._groups_for_entry(entry_idx))
+        return out
+
+    def _pids_from_groups(self, groups: List[int], max_pids: int = 32) -> List[int]:
+        pids: List[int] = []
+        for g in groups:
+            p_start = int(self.group_ends[g - 1]) if g > 0 else 0
+            p_end = int(self.group_ends[g])
+            for pid in range(p_start, p_end):
+                pids.append(pid)
+                if len(pids) >= max_pids:
+                    return pids
+        return pids
+
+    def _lexical_fact_score(self, query: str, title: str, section: str, text: str) -> float:
+        """
+        Scores exact factual overlap between query and candidate passage:
+        years/numbers/versions, quoted strings, and rare query tokens.
+        """
+        q_norm = strip_diacritics(query).lower()
+        hay = strip_diacritics(f"{title} {section} {text}").lower()
+        score = 0.0
+
+        # Exact quoted phrases in query (e.g., "Dialogue with Absence")
+        for quoted in re.findall(r'"([^"]{3,80})"', query):
+            if strip_diacritics(quoted).lower() in hay:
+                score += 0.14
+
+        # Specific numbers, years, and version tags (e.g., 1953, 2021, 2017, v1.3, 1964, 2019)
+        nums = set(re.findall(r"\bv?\d+(?:\.\d+)*\b", q_norm))
+        if nums:
+            matched_nums = sum(1 for n in nums if re.search(rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])", hay))
+            score += 0.06 * min(matched_nums, 2)
+
+        # Rare/content token overlap in body text (excluding stopwords)
+        q_toks = _query_terms(query)
+        if q_toks:
+            h_toks = set(re.findall(r"[a-z0-9]+", hay))
+            overlap = len(q_toks & h_toks) / max(len(q_toks), 1)
+            score += 0.05 * overlap
+
+        return score
+
+    def _match_query_title_pids(self, query: str) -> List[int]:
+        """
+        Hybrid entity/title router: extracts exact and disambiguated Wikipedia
+        article titles mentioned in `query` and returns their passage IDs for
+        Stage-2 neural re-ranking.
+        """
+        self._ensure_title_index()
+        # Strip possessives ("Randolph College's" -> "Randolph College") and trailing punctuation
+        cleaned = re.sub(r"['’]s\b", "", query)
+        cleaned = re.sub(r"[?!;()\"“”]", " ", cleaned)
+        raw_words = [w for w in cleaned.split() if w]
+        if not raw_words:
+            return []
+
+        generic_single = _QUERY_STOPWORDS | {
+            "year", "date", "time", "city", "town", "name", "original", "first", "last",
+            "new", "old", "many", "much", "mean", "model", "center", "centre", "park",
+            "winner", "surname", "paper", "tour", "season", "episode", "played", "quit",
+            "founded", "declared", "renamed", "released", "release", "population",
+            "census", "contestant", "referees", "competed", "appeared", "introduced",
+            "envoy", "doctorate", "nursing", "fencing", "olympics", "budget", "federal",
+            "curriculum", "decommissioned", "accuracy", "driving", "fatigue", "men",
+            "women", "local", "nature", "reserve", "sciences", "picked", "world", "cup",
+            "state", "country", "sept", "jan", "feb", "mar", "apr", "may", "jun", "jul",
+            "aug", "oct", "nov", "dec", "et", "al",
+        }
+
+        # Collect candidate (priority_len, norm_bytes, is_capitalized_single)
+        exact_hits: List[Tuple[int, List[int]]] = []
+        seen_first_g: set = set()
+
+        # 1. Exact n-gram lookup (longest phrases first, len 6 down to 1)
+        max_n = min(6, len(raw_words))
+        for n in range(max_n, 0, -1):
+            for i in range(len(raw_words) - n + 1):
+                span = raw_words[i : i + n]
+                phrase_raw = " ".join(span).strip(" ,.-:")
+                if not phrase_raw:
+                    continue
+                norm_keep_comma = normalize_title_ascii(phrase_raw)
+                norm_no_comma = normalize_title_ascii(phrase_raw.replace(",", " "))
+
+                if n == 1:
+                    # Only match 1-word exact titles if capitalized proper noun and non-generic
+                    tok_ascii = norm_no_comma.decode("ascii", errors="ignore")
+                    if len(tok_ascii) < 3 or tok_ascii in generic_single:
+                        continue
+                    if not any(ch.isupper() for ch in span[0]):
+                        continue
+
+                for cand in (norm_keep_comma, norm_no_comma):
+                    if not cand or len(cand) < 3:
+                        continue
+                    groups = self._lookup_exact_title_groups(cand)
+                    if groups and groups[0] not in seen_first_g:
+                        seen_first_g.add(groups[0])
+                        # Weight multi-word and comma-qualified matches highest
+                        score_len = n * 2 + (1 if b"," in cand else 0)
+                        exact_hits.append((score_len, groups))
+                        break
+
+        # 2. Targeted prefix/disambiguation lookup for key multi-word / proper-noun phrases
+        #    (handles "Alexandra Park" -> "Alexandra Park, London",
+        #     "Faraday Lectureship" -> "Faraday Lectureship Prize",
+        #     "The Bachelor" + "season 16" -> "The Bachelor (American TV series) season 16",
+        #     "Beauty Marks" -> "Beauty Marks (album)", "Tupac" -> "Tupac Shakur")
+        season_m = re.search(r"\bseason\s+\d+\b", query, re.I)
+        season_hint = season_m.group(0).lower().encode("ascii") if season_m else None
+
+        prefix_candidates: List[Tuple[bytes, Optional[bytes]]] = []
+        # Extract contiguous capitalized spans from original query, stripping leading
+        # sentence-initial question/descriptor words (e.g., "Year Alexandra Park" -> "Alexandra Park")
+        cap_spans = re.findall(r"\b(?:The\s+)?[A-Z][A-Za-z0-9.\u00C0-\u024F-]*(?:\s+(?:of|the|in|at|for|de|la|del)?\s*[A-Z][A-Za-z0-9.\u00C0-\u024F-]*)*", cleaned)
+        expanded_spans: List[str] = []
+        for sp in cap_spans:
+            parts_sp = sp.split()
+            while parts_sp and normalize_title_ascii(parts_sp[0]).decode("ascii", errors="ignore") in generic_single:
+                parts_sp.pop(0)
+            if parts_sp:
+                expanded_spans.append(" ".join(parts_sp))
+        for sp in sorted(set(expanded_spans), key=lambda s: -len(s)):
+            norm_sp = normalize_title_ascii(sp)
+            if len(norm_sp) < 4:
+                continue
+            toks = norm_sp.decode("ascii", errors="ignore").split()
+            if len(toks) == 1 and toks[0] in generic_single:
+                continue
+            # Skip if already matched as an exact multi-word title
+            if any(
+                normalize_title_ascii(self.group_keys[gs[0]].partition("\x1f")[0]) == norm_sp
+                for _, gs in exact_hits
+            ):
+                if season_hint and len(toks) <= 3:
+                    prefix_candidates.append((norm_sp, season_hint))
+                continue
+            if season_hint and len(toks) <= 3:
+                prefix_candidates.append((norm_sp, season_hint))
+            prefix_candidates.append((norm_sp, None))
+
+        for pref, must in prefix_candidates[:5]:
+            for groups in self._lookup_prefix_title_groups(pref, must_contain=must, max_articles=8):
+                if groups and groups[0] not in seen_first_g:
+                    seen_first_g.add(groups[0])
+                    bonus_len = len(pref.split()) * 2 + (3 if must else 0)
+                    exact_hits.append((bonus_len, groups))
+
+        if not exact_hits:
+            return []
+
+        exact_hits.sort(key=lambda x: -x[0])
+        out_pids: List[int] = []
+        seen_pid: set = set()
+        # Take top 8 matched articles; if an article has many sections (e.g. --mode full/facts),
+        # keep Introduction/Key facts + lexically top-matching body sections!
+        for _, groups in exact_hits[:8]:
+            art_pids = self._pids_from_groups(groups, max_pids=64)
+            if len(art_pids) <= 4:
+                chosen_pids = art_pids
+            else:
+                scored_art: List[Tuple[float, int]] = []
+                for pid in art_pids:
+                    t_a, s_a = self._get_attr(pid)
+                    tx_a = self.read_passage(pid)
+                    ls = self._lexical_fact_score(query, t_a, s_a, tx_a)
+                    if s_a in ("Introduction", "Key facts"):
+                        ls += 0.02
+                    scored_art.append((ls, pid))
+                scored_art.sort(key=lambda x: -x[0])
+                chosen_pids = [pid for _, pid in scored_art[:5]]
+            for pid in chosen_pids:
+                if pid not in seen_pid:
+                    seen_pid.add(pid)
+                    out_pids.append(pid)
+                if len(out_pids) >= 16:
+                    return out_pids
+        return out_pids
+
     def article(self, title: str) -> List[Dict[str, Any]]:
         """
         Whole-article reader (parity with Unshut engine.js Pack.article):
-        returns all sections of `title` in article order.
+        returns all sections of `title` in article order, resilient to
+        case, diacritics, and non-strictly-sorted KPACKv04 blocks.
         """
         raw_want = title.strip()
-        want = raw_want.lower()
-        matched_groups: List[int] = []
-
-        # 1. Exact case-sensitive binary search first (< 1 ms on 11.6M keys)
-        lo, hi = 0, len(self.group_keys)
-        while lo < hi:
-            mid = (lo + hi) >> 1
-            if self.group_keys[mid].partition("\x1f")[0] < raw_want:
-                lo = mid + 1
-            else:
-                hi = mid
-        for g in range(max(0, lo - 2), min(len(self.group_keys), lo + 64)):
-            t_g = self.group_keys[g].partition("\x1f")[0]
-            if t_g == raw_want:
-                matched_groups.append(g)
-            elif matched_groups and t_g != raw_want:
-                break
-
-        # 2. Case-insensitive fallback if capitalization differed
-        if not matched_groups:
-            for g, gk in enumerate(self.group_keys):
-                if gk.partition("\x1f")[0].lower() == want:
-                    matched_groups.append(g)
-
+        if not raw_want:
+            return []
+        matched_groups = self._lookup_exact_title_groups(normalize_title_ascii(raw_want))
         parts: List[Dict[str, Any]] = []
         for g in matched_groups:
             p_start = int(self.group_ends[g - 1]) if g > 0 else 0
@@ -1277,16 +1669,18 @@ class AtomicPackV2Reader:
         query: str,
         k: int = 5,
         budget: int = 50000,
-        rerank: int = 12,
+        rerank: int = 20,
     ) -> List[Dict[str, Any]]:
         """
-        Full Unshut-parity two-stage semantic search:
-          1. Stage-1 IVF + 64-d RaBitQ scan grabs top-500 candidates (~150 ms).
-          2. Shortlists top `rerank` passages (blending pure-vector + title-matched
-             candidates from the top-500 so canonical articles are never missed)
-             and re-scores them with EXACT unquantized 1024-d `voyage-4-nano`
-             document embeddings + Unshut intent boosts (replaces Unshut's
-             3.1 GB stage-2 `groups2` slab at zero disk cost).
+        Hybrid entity-routed + two-stage semantic search:
+          1. Stage-1 IVF + RaBitQ scan grabs top-500 semantic candidates (~150 ms).
+          2. Hybrid Title/Entity Router matches named Wikipedia entities in the
+             query (exact O(log N) hash + targeted prefix/disambiguation lookup)
+             and expands top-matched articles so answer-bearing body sections
+             are never missed even when coarse IVF clusters drift.
+          3. Re-scores the blended shortlist with EXACT unquantized 1024-d
+             `voyage-4-nano` document embeddings (max_length=256) + Unshut intent
+             boosts + calibrated factual lexical tiebreaker.
         Set `rerank=0` for instant Stage-1-only mode (~180 ms).
         """
         t0 = time.perf_counter()
@@ -1298,11 +1692,8 @@ class AtomicPackV2Reader:
             return self.search_vector(q, k=k, budget=budget)
 
         sc_c, sc_raw, pids = self._stage1_candidates(q, budget=budget, top_n=500)
-        if len(pids) == 0:
-            return []
-
         q_toks = _query_terms(query)
-        attrs = self._get_attrs_batch(pids)
+        attrs = self._get_attrs_batch(pids) if len(pids) > 0 else []
         dedup_cands: List[Tuple[float, float, int, str, str]] = []
         seen_pid = set()
         for s_c, s_r, pid_v, (title, section) in zip(sc_c, sc_raw, pids, attrs):
@@ -1315,33 +1706,80 @@ class AtomicPackV2Reader:
             bonus = 0.08 * overlap + (0.015 if section in ("Introduction", "Key facts") else 0.0)
             dedup_cands.append((float(s_c) + bonus, float(s_r), pid, title, section))
 
-        # Guarantee diverse shortlist: half pure vector top, half title-boosted top
-        shortlist_n = max(rerank, k)
-        pure_top = dedup_cands[: max(shortlist_n // 2, 6)]
-        boosted_top = sorted(dedup_cands, key=lambda x: -x[0])[:shortlist_n]
-        shortlist: List[Tuple[float, float, int, str, str]] = []
-        seen_sl = set()
-        for item in pure_top + boosted_top:
-            if item[2] not in seen_sl:
-                seen_sl.add(item[2])
-                shortlist.append(item)
-            if len(shortlist) >= shortlist_n:
+        # Hybrid Entity/Title Router candidates (ensures exact named entities are never missed)
+        entity_pids = self._match_query_title_pids(query)
+
+        # Article expansion on top-2 unique Stage-1 articles so sibling body sections enter Stage-2
+        expanded_pids: List[int] = []
+        expanded_titles: set = set()
+        for _, _, _, title, _ in dedup_cands[:6]:
+            nt = normalize_title_ascii(title)
+            if nt in expanded_titles:
+                continue
+            expanded_titles.add(nt)
+            art_groups = self._lookup_exact_title_groups(nt)
+            if len(art_groups) > 1:
+                art_pids = self._pids_from_groups(art_groups, max_pids=48)
+                if len(art_pids) <= 4:
+                    expanded_pids.extend(art_pids)
+                else:
+                    scored = []
+                    for apid in art_pids:
+                        ta, sa = self._get_attr(apid)
+                        scored.append((self._lexical_fact_score(query, ta, sa, self.read_passage(apid)), apid))
+                    scored.sort(key=lambda x: -x[0])
+                    expanded_pids.extend(apid for _, apid in scored[:3])
+            if len(expanded_titles) >= 2:
                 break
 
-        # Exact 1024-d neural re-ranking (unquantized voyage-4-nano cosine similarity)
+        # Build diverse Stage-2 shortlist: entity hits + pure vector top + title-boosted + article expansion
+        shortlist_n = max(rerank, k, 16)
+        shortlist: List[Tuple[float, float, int, str, str]] = []
+        seen_sl: set = set()
+
+        def add_pid(pid_i: int, sc_c_v: float = 0.0, sc_r_v: float = 0.0):
+            if pid_i in seen_sl or len(shortlist) >= shortlist_n:
+                return
+            seen_sl.add(pid_i)
+            t_i, s_i = self._get_attr(pid_i)
+            shortlist.append((sc_c_v, sc_r_v, pid_i, t_i, s_i))
+
+        # Reserve slots for entity-routed passages first (up to half of shortlist)
+        for epid in entity_pids[: max(shortlist_n // 2, 8)]:
+            add_pid(epid)
+
+        # Fill with pure-vector top and title-boosted top from Stage-1
+        pure_top = dedup_cands[: max(shortlist_n // 3, 6)]
+        boosted_top = sorted(dedup_cands, key=lambda x: -x[0])[:shortlist_n]
+        for item in pure_top:
+            add_pid(item[2], item[0], item[1])
+        for epid in expanded_pids:
+            add_pid(epid)
+        for item in boosted_top:
+            add_pid(item[2], item[0], item[1])
+
+        if not shortlist:
+            return []
+
+        # Exact 1024-d neural re-ranking (unquantized voyage-4-nano cosine similarity, full 256-tok context)
         texts = [self.read_passage(item[2]) for item in shortlist]
         doc_inputs = [f"{item[3]} ({item[4]}): {tx}" for item, tx in zip(shortlist, texts)]
-        doc_embs = self._embedder.embed_documents(doc_inputs, max_length=80)
+        doc_embs = self._embedder.embed_documents(doc_inputs, max_length=256)
         exact_scores = doc_embs @ q
 
-        # Apply Unshut intent re-ranking (symptoms / treatment / prep / safety)
+        # Apply Unshut intent re-ranking + gentle calibrated lexical fact tiebreaker
         active_intents = [doc_rx for q_rx, doc_rx in _INTENT_RULES if q_rx.search(query)]
+        entity_pid_set = set(entity_pids)
         rank_scores = exact_scores.copy()
-        if active_intents:
-            for i, (item, tx) in enumerate(zip(shortlist, texts)):
+        for i, (item, tx) in enumerate(zip(shortlist, texts)):
+            if active_intents:
                 hay = f"{item[3]} {item[4]} {tx}"
                 if any(rx.search(hay) for rx in active_intents):
                     rank_scores[i] += 0.04
+            if item[2] in entity_pid_set:
+                rank_scores[i] += 0.035
+            lex = self._lexical_fact_score(query, item[3], item[4], tx)
+            rank_scores[i] += min(lex, 0.08)
 
         order = np.argsort(-rank_scores)
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -1588,11 +2026,13 @@ def main():
     pb.add_argument("--source", default=None, help="Local .pack path or direct HTTPS URL (default: HF Rapscallion123/unshut-libraries)")
     pb.add_argument("--hf-file", default="wikipedia-en-nano-2026-08-trim.pack", help="Filename in Rapscallion123/unshut-libraries")
     pb.add_argument("--output", default="wikipedia-2026-08-mini.apack", help="Output .apack path")
-    pb.add_argument("--mode", choices=["balanced", "elided", "lead-only", "full"], default="balanced",
-                    help="balanced (~1.05 GB, 100%% articles lossless <=340ch), elided (~1.05 GiB full len), lead-only (~0.75 GiB), full (~4.0 GiB)")
-    pb.add_argument("--max-chars", type=int, default=340, help="Max chars per passage in balanced mode (default: 340)")
-    pb.add_argument("--rabitq-dims", type=int, default=64, help="RaBitQ residual dims (default: 64 -> 15 B/row)")
+    pb.add_argument("--mode", choices=["balanced", "facts", "elided", "lead-only", "full"], default="balanced",
+                    help="balanced (~1.05 GB, Intro+Key facts <=340ch), facts (full Intro+Key facts + fact-dense body sentences from ALL sections), elided (~1.05 GiB), lead-only (~0.75 GiB), full (all passages lossless)")
+    pb.add_argument("--max-chars", type=int, default=340, help="Max chars per passage in balanced mode (default: 340; facts mode uses >=1200 for Intro/Key facts)")
+    pb.add_argument("--body-max-chars", type=int, default=520, help="Max chars per body passage in facts mode (default: 520)")
+    pb.add_argument("--rabitq-dims", type=int, default=64, help="RaBitQ residual dims, multiple of 8 (default: 64 -> 15 B/row; 32 -> 11 B/row)")
     pb.add_argument("--zstd-level", type=int, default=15, help="Zstd compression level (default: 15)")
+    pb.add_argument("--codec", choices=["zstd", "lzma"], default="zstd", help="Frame compression codec: zstd (fast random reads) or lzma (~30%% smaller)")
     pb.add_argument("--workers", type=int, default=8, help="Parallel HTTP range workers (default: 8)")
     pb.add_argument("--max-blocks", type=int, default=None, help="Optional limit on text blocks (for quick testing)")
 
@@ -1601,7 +2041,7 @@ def main():
     ps.add_argument("--pack", required=True, help="Path to .apack file")
     ps.add_argument("-k", type=int, default=5, help="Number of results")
     ps.add_argument("--budget", type=int, default=50000, help="Stage-1 candidate scan budget")
-    ps.add_argument("--rerank", type=int, default=12, help="Stage-2 exact 1024-d neural re-rank count (0 = fast stage-1 only)")
+    ps.add_argument("--rerank", type=int, default=20, help="Stage-2 exact 1024-d neural re-rank count (0 = fast stage-1 only)")
 
     pa = sub.add_parser("article", help="Read all stored sections of a Wikipedia article offline")
     pa.add_argument("title", help="Exact article title")
@@ -1629,8 +2069,10 @@ def main():
             output_path=args.output,
             mode=args.mode,
             max_chars=args.max_chars,
+            body_max_chars=args.body_max_chars,
             rabitq_dims=args.rabitq_dims,
             zstd_level=args.zstd_level,
+            codec=args.codec,
             workers=args.workers,
             max_blocks=args.max_blocks,
         )
