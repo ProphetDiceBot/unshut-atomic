@@ -1332,16 +1332,20 @@ class AtomicPackV2Reader:
         must_contain: Optional[bytes] = None,
         max_articles: int = 4,
     ) -> List[List[int]]:
-        """Finds up to `max_articles` articles whose normalized title starts with `prefix_ascii`."""
+        """
+        Finds up to `max_articles` articles whose normalized title starts with
+        `prefix_ascii`, preferring shorter canonical titles over long subtitles.
+        """
         if len(prefix_ascii) < 4:
             return []
         self._ensure_title_index()
         blob = self._title_blob
         pat = b"\n" + prefix_ascii
-        out: List[List[int]] = []
+        candidates: List[Tuple[int, int]] = []
         pos = 0
         scanned = 0
-        while len(out) < max_articles and scanned < 40:
+        scan_limit = max(max_articles * 8, 80)
+        while scanned < scan_limit:
             idx = blob.find(pat, pos)
             if idx == -1:
                 break
@@ -1356,6 +1360,14 @@ class AtomicPackV2Reader:
                 continue
             if must_contain and must_contain not in line:
                 continue
+            # Prefer shorter canonical titles (penalize colons / long subtitles)
+            penalty = len(line) + (40 if b":" in line else 0) + (20 if b"(" in line and not must_contain else 0)
+            candidates.append((penalty, idx))
+        if not candidates:
+            return []
+        candidates.sort(key=lambda x: x[0])
+        out: List[List[int]] = []
+        for _, idx in candidates[:max_articles]:
             entry_idx = blob.count(b"\n", 0, idx)
             out.append(self._groups_for_entry(entry_idx))
         return out
@@ -1391,12 +1403,16 @@ class AtomicPackV2Reader:
             matched_nums = sum(1 for n in nums if re.search(rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])", hay))
             score += 0.06 * min(matched_nums, 2)
 
-        # Rare/content token overlap in body text (excluding stopwords)
+        # Rare/content token overlap in body text (including 4+ char prefix matches like penn->pennsylvania)
         q_toks = _query_terms(query)
         if q_toks:
             h_toks = set(re.findall(r"[a-z0-9]+", hay))
-            overlap = len(q_toks & h_toks) / max(len(q_toks), 1)
-            score += 0.05 * overlap
+            hits = 0
+            for qt in q_toks:
+                if qt in h_toks or (len(qt) >= 4 and any(ht.startswith(qt) for ht in h_toks)):
+                    hits += 1
+            overlap = hits / max(len(q_toks), 1)
+            score += 0.06 * overlap
 
         return score
 
@@ -1429,6 +1445,7 @@ class AtomicPackV2Reader:
 
         # Collect candidate (priority_len, norm_bytes, is_capitalized_single)
         exact_hits: List[Tuple[int, List[int]]] = []
+        matched_exact_norms: List[bytes] = []
         seen_first_g: set = set()
 
         # 1. Exact n-gram lookup (longest phrases first, len 6 down to 1)
@@ -1449,13 +1466,23 @@ class AtomicPackV2Reader:
                         continue
                     if not any(ch.isupper() for ch in span[0]):
                         continue
+                else:
+                    # Skip multi-word n-grams composed entirely of generic/question words (e.g. "How Many")
+                    span_toks = norm_no_comma.decode("ascii", errors="ignore").split()
+                    if not span_toks or all(t in generic_single for t in span_toks):
+                        continue
 
                 for cand in (norm_keep_comma, norm_no_comma):
                     if not cand or len(cand) < 3:
                         continue
+                    # Skip strict substrings of an already-matched longer exact title
+                    # (e.g., skip "different world" after matching "a different world")
+                    if any(cand in prev and cand != prev for prev in matched_exact_norms):
+                        continue
                     groups = self._lookup_exact_title_groups(cand)
                     if groups and groups[0] not in seen_first_g:
                         seen_first_g.add(groups[0])
+                        matched_exact_norms.append(cand)
                         # Weight multi-word and comma-qualified matches highest
                         score_len = n * 2 + (1 if b"," in cand else 0)
                         exact_hits.append((score_len, groups))
@@ -1487,20 +1514,28 @@ class AtomicPackV2Reader:
             toks = norm_sp.decode("ascii", errors="ignore").split()
             if len(toks) == 1 and toks[0] in generic_single:
                 continue
-            # Skip if already matched as an exact multi-word title
-            if any(
-                normalize_title_ascii(self.group_keys[gs[0]].partition("\x1f")[0]) == norm_sp
-                for _, gs in exact_hits
-            ):
-                if season_hint and len(toks) <= 3:
-                    prefix_candidates.append((norm_sp, season_hint))
+            # Skip prefix lookup if norm_sp is already a strict substring of a longer matched exact title
+            if any(norm_sp in prev and norm_sp != prev for prev in matched_exact_norms):
                 continue
+            # Skip prefix lookup ONLY if already matched as a non-disambiguation exact title
+            matched_exact = [
+                gs for _, gs in exact_hits
+                if normalize_title_ascii(self.group_keys[gs[0]].partition("\x1f")[0]) == norm_sp
+            ]
+            if matched_exact:
+                first_pid = int(self.group_ends[matched_exact[0][0] - 1]) if matched_exact[0][0] > 0 else 0
+                first_tx = self.read_passage(first_pid)[:120].lower()
+                is_disambig = ("may refer to" in first_tx) or ("can refer to" in first_tx)
+                if not is_disambig:
+                    if season_hint and len(toks) <= 3:
+                        prefix_candidates.append((norm_sp, season_hint))
+                    continue
             if season_hint and len(toks) <= 3:
                 prefix_candidates.append((norm_sp, season_hint))
             prefix_candidates.append((norm_sp, None))
 
         for pref, must in prefix_candidates[:5]:
-            for groups in self._lookup_prefix_title_groups(pref, must_contain=must, max_articles=8):
+            for groups in self._lookup_prefix_title_groups(pref, must_contain=must, max_articles=12):
                 if groups and groups[0] not in seen_first_g:
                     seen_first_g.add(groups[0])
                     bonus_len = len(pref.split()) * 2 + (3 if must else 0)
@@ -1512,11 +1547,18 @@ class AtomicPackV2Reader:
         exact_hits.sort(key=lambda x: -x[0])
         out_pids: List[int] = []
         seen_pid: set = set()
-        # Take top 8 matched articles; if an article has many sections (e.g. --mode full/facts),
-        # keep Introduction/Key facts + lexically top-matching body sections!
-        for _, groups in exact_hits[:8]:
-            art_pids = self._pids_from_groups(groups, max_pids=64)
-            if len(art_pids) <= 4:
+        # Scan up to 256 passages per matched article so long biographies / multi-section
+        # articles (e.g. Tupac Shakur, Alma S. Woolley, Alexandra Park, London) always
+        # surface their lexically best fact-bearing body passages into Stage-2.
+        for rank_i, (_, groups) in enumerate(exact_hits[:10]):
+            art_pids = self._pids_from_groups(groups, max_pids=256)
+            # Skip pure disambiguation stub pages so their disambiguated siblings win slots
+            if len(art_pids) <= 2:
+                head_tx = self.read_passage(art_pids[0])[:120].lower()
+                if "may refer to" in head_tx or "can refer to" in head_tx:
+                    continue
+            per_art_cap = 7 if rank_i == 0 else (4 if rank_i < 3 else 2)
+            if len(art_pids) <= per_art_cap:
                 chosen_pids = art_pids
             else:
                 scored_art: List[Tuple[float, int]] = []
@@ -1525,15 +1567,15 @@ class AtomicPackV2Reader:
                     tx_a = self.read_passage(pid)
                     ls = self._lexical_fact_score(query, t_a, s_a, tx_a)
                     if s_a in ("Introduction", "Key facts"):
-                        ls += 0.02
+                        ls += 0.015
                     scored_art.append((ls, pid))
                 scored_art.sort(key=lambda x: -x[0])
-                chosen_pids = [pid for _, pid in scored_art[:5]]
+                chosen_pids = [pid for _, pid in scored_art[:per_art_cap]]
             for pid in chosen_pids:
                 if pid not in seen_pid:
                     seen_pid.add(pid)
                     out_pids.append(pid)
-                if len(out_pids) >= 16:
+                if len(out_pids) >= 20:
                     return out_pids
         return out_pids
 
@@ -1709,31 +1751,52 @@ class AtomicPackV2Reader:
         # Hybrid Entity/Title Router candidates (ensures exact named entities are never missed)
         entity_pids = self._match_query_title_pids(query)
 
-        # Article expansion on top-2 unique Stage-1 articles so sibling body sections enter Stage-2
+        # Article & parent-article expansion on top Stage-1 hits (both pure & title-boosted):
+        # 1) If a Stage-1 hit is a sub-article ("Parent – Sub-event", e.g. Olympic events),
+        #    also expand the parent overview article ("Parent").
+        # 2) Expand sibling sections of top Stage-1 articles.
+        shortlist_n = max(rerank, k, 20)
+        pure_top = dedup_cands[: max(shortlist_n // 3, 6)]
+        boosted_top = sorted(dedup_cands, key=lambda x: -x[0])[:shortlist_n]
+
         expanded_pids: List[int] = []
+        parent_overview_pids: List[int] = []
+        parent_overview_set: set = set()
         expanded_titles: set = set()
-        for _, _, _, title, _ in dedup_cands[:6]:
-            nt = normalize_title_ascii(title)
-            if nt in expanded_titles:
-                continue
-            expanded_titles.add(nt)
-            art_groups = self._lookup_exact_title_groups(nt)
-            if len(art_groups) > 1:
-                art_pids = self._pids_from_groups(art_groups, max_pids=48)
-                if len(art_pids) <= 4:
-                    expanded_pids.extend(art_pids)
-                else:
-                    scored = []
-                    for apid in art_pids:
-                        ta, sa = self._get_attr(apid)
-                        scored.append((self._lexical_fact_score(query, ta, sa, self.read_passage(apid)), apid))
-                    scored.sort(key=lambda x: -x[0])
-                    expanded_pids.extend(apid for _, apid in scored[:3])
-            if len(expanded_titles) >= 2:
+        for _, _, _, title, _ in boosted_top[:6] + pure_top[:4]:
+            cand_titles: List[Tuple[str, bool]] = [(title, False)]
+            for dash in (" – ", " — ", " - "):
+                if dash in title:
+                    cand_titles.insert(0, (title.split(dash, 1)[0].strip(), True))
+                    break
+            for ct, is_parent in cand_titles:
+                nt = normalize_title_ascii(ct)
+                if not nt or nt in expanded_titles:
+                    continue
+                expanded_titles.add(nt)
+                art_groups = self._lookup_exact_title_groups(nt)
+                if art_groups:
+                    art_pids = self._pids_from_groups(art_groups, max_pids=128)
+                    if len(art_pids) <= 4:
+                        chosen_exp = art_pids
+                    else:
+                        scored = []
+                        for apid in art_pids:
+                            ta, sa = self._get_attr(apid)
+                            scored.append((self._lexical_fact_score(query, ta, sa, self.read_passage(apid)), apid))
+                        scored.sort(key=lambda x: -x[0])
+                        chosen_exp = [apid for _, apid in scored[:3]]
+                    if is_parent:
+                        for pid_e in chosen_exp:
+                            if pid_e not in parent_overview_set:
+                                parent_overview_set.add(pid_e)
+                                parent_overview_pids.append(pid_e)
+                    else:
+                        expanded_pids.extend(chosen_exp)
+            if len(expanded_titles) >= 8:
                 break
 
-        # Build diverse Stage-2 shortlist: entity hits + pure vector top + title-boosted + article expansion
-        shortlist_n = max(rerank, k, 16)
+        # Build diverse Stage-2 shortlist: parent overviews + entity hits + sibling expansion + Stage-1
         shortlist: List[Tuple[float, float, int, str, str]] = []
         seen_sl: set = set()
 
@@ -1744,17 +1807,16 @@ class AtomicPackV2Reader:
             t_i, s_i = self._get_attr(pid_i)
             shortlist.append((sc_c_v, sc_r_v, pid_i, t_i, s_i))
 
-        # Reserve slots for entity-routed passages first (up to half of shortlist)
-        for epid in entity_pids[: max(shortlist_n // 2, 8)]:
+        for epid in parent_overview_pids[:4]:
+            add_pid(epid)
+        for epid in entity_pids[: max(int(shortlist_n * 0.6), 10)]:
+            add_pid(epid)
+        for epid in expanded_pids[:4]:
             add_pid(epid)
 
         # Fill with pure-vector top and title-boosted top from Stage-1
-        pure_top = dedup_cands[: max(shortlist_n // 3, 6)]
-        boosted_top = sorted(dedup_cands, key=lambda x: -x[0])[:shortlist_n]
         for item in pure_top:
             add_pid(item[2], item[0], item[1])
-        for epid in expanded_pids:
-            add_pid(epid)
         for item in boosted_top:
             add_pid(item[2], item[0], item[1])
 
@@ -1777,6 +1839,8 @@ class AtomicPackV2Reader:
                 if any(rx.search(hay) for rx in active_intents):
                     rank_scores[i] += 0.04
             if item[2] in entity_pid_set:
+                rank_scores[i] += 0.035
+            elif item[2] in parent_overview_set:
                 rank_scores[i] += 0.035
             lex = self._lexical_fact_score(query, item[3], item[4], tx)
             rank_scores[i] += min(lex, 0.08)

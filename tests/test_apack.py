@@ -267,8 +267,9 @@ def test_apack_v2_hybrid_entity_routing_unsorted_and_lzma(tmp_path):
     # Deliberately out-of-order titles (matching real KPACKv04 block order)
     passages = [
         ("James Vernon the Younger", "Introduction", "James Vernon the Younger was an envoy to Denmark from 1702 to 1707."),
+        ("Alexandra Park", "Introduction", "Alexandra Park may refer to:"),
         ("Alexandra Park, London", "Introduction", "Alexandra Park is a 200-acre park in north London."),
-        ("Alexandra Park, London", "Nature", "Alexandra Park was declared a local nature reserve in 2013."),
+        ("Alexandra Park, London", "History", "Alexandra Park was declared a local nature reserve in 2013."),
         ("Faraday Lectureship Prize", "Recipients", "The 1953 Faraday Lectureship Prize winner was Christopher Kelk Ingold."),
         ("Randolph College", "Academics", "In 2021 Randolph College adopted the TAKE2 curriculum model."),
     ]
@@ -283,7 +284,7 @@ def test_apack_v2_hybrid_entity_routing_unsorted_and_lzma(tmp_path):
     rot = generate_orthogonal_matrix(r_dims, seed=2026)
     P_q = np.zeros((d, r_dims), dtype=np.float16)
     P_q[:r_dims, :] = rot.astype(np.float16)
-    slice_starts = np.array([0, 2, 3, 4, 5], dtype=np.uint32)
+    slice_starts = np.array([0, 2, 4, 5, 6], dtype=np.uint32)
 
     codes, corr = rabitq_encode_residual(np.zeros((len(passages), r_dims), dtype=np.float32), rot)
     row_bytes = 1 + (r_dims // 8) + 2 + 4
@@ -367,10 +368,13 @@ def test_apack_v2_hybrid_entity_routing_unsorted_and_lzma(tmp_path):
         assert len(art) == 2
         assert "2013" in art[1]["text"]
 
-        # Hybrid entity router finds exact & prefix titles directly from natural-language questions
+        # Hybrid entity router finds exact, disambiguated, and prefix titles from natural-language questions
         assert 0 in reader._match_query_title_pids("First year James Vernon the Younger was envoy to Denmark?")
-        assert 2 in reader._match_query_title_pids("Year Alexandra Park was declared a local nature reserve?")
-        assert 3 in reader._match_query_title_pids("Surname of the 1953 Faraday Lectureship winner?")
-        assert 4 in reader._match_query_title_pids("Randolph College's new 2021 curriculum model?")
+        # Disambiguation stub ("Alexandra Park may refer to:") must NOT block "Alexandra Park, London"
+        ap_pids = reader._match_query_title_pids("Year Alexandra Park was declared a local nature reserve?")
+        assert 3 in ap_pids
+        assert 1 not in ap_pids
+        assert 4 in reader._match_query_title_pids("Surname of the 1953 Faraday Lectureship winner?")
+        assert 5 in reader._match_query_title_pids("Randolph College's new 2021 curriculum model?")
     finally:
         reader.close()

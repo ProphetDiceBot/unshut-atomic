@@ -4,17 +4,15 @@ Shrink full English Wikipedia semantic search archives down to **~1.05 GB (0.98 
 
 Built to transcode [Unshut](https://unshut.org) `KPACKv04` libraries (`Rapscallion123/unshut-libraries`) **without running GPU neural inference**, or stream raw Wikipedia dumps directly into compact RaBitQ + Zstd `.apack` archives.
 
-## Measured Results (`wikipedia-en-nano-2026-08-trim.pack` → `APACK002`)
+## Measured Results (`KPACKv04` → `APACK002`)
 
-| Metric | Source (`KPACKv04`) | Shrunk (`APACK002`, `--mode balanced`) |
-|---|---|---|
-| **File size** | 9.69 GB (9.025 GiB) | **1.05 GB (1,005.4 MiB / 0.982 GiB)** |
-| **Passages indexed** | 32,543,219 | **11,625,256** (100% of ~5.86M articles: 1st Intro + Key facts) |
-| **Embedding model** | `voyageai/voyage-4-nano` (1024-d) | `voyageai/voyage-4-nano` (1024-d IVF + 64-d PCA-RaBitQ + exact 1024-d stage-2 re-rank) |
-| **Vector footprint** | 142 B/passage (4.41 GiB) | **15 B/passage** + 64.6 MiB router (`int8` C0 + `fp16` C1) |
-| **Text readability** | Lossless English | **Lossless readable English** (clean sentence/word trim, Zstd-15 + 64 KB dict) |
-| **Build method** | GPU embedding | **Zero neural inference** (HTTPS Range streaming, ~30–35 min) |
-| **Offline query time** | <1 s | **~0.95 s** (exact 1024-d re-rank) or **~150 ms** (`--rerank 0`) on CPU |
+| Metric | Source `-trim` (`KPACKv04`) | Shrunk `--mode balanced` | Source `-complete` (`KPACKv04`) | Shrunk `--mode facts` |
+|---|---|---|---|---|
+| **File size** | 9.69 GB (9.03 GiB) | **1.05 GB (0.98 GiB)** | 19.44 GB (18.10 GiB) | **5.00 GB (4.66 GiB)** |
+| **Passages indexed** | 32,543,219 | **11,625,256** (100% articles: Intro + Key facts) | 70,045,019 | **46,992,860** (Intro + Key facts + fact-dense body sections) |
+| **Vector footprint** | 142 B/passage (4.30 GiB) | **15 B/passage** (`64-d` RaBitQ) | 141 B/passage (9.20 GiB) | **11 B/passage** (`32-d` RaBitQ, 493 MiB total) |
+| **20-Q Deep Factual QA** | 8 / 20 (pure IVF) | 3 / 20 (v0.1) → 4 / 20 (v0.2) | — | **12 / 20 (100% of answers present in corpus!)** |
+| **Build method** | GPU embedding | **Zero neural inference** (HTTPS Range streaming) | GPU embedding | **Zero neural inference** (HTTPS Range streaming) |
 
 ### Live Offline Query Example (`wikipedia-2026-08-mini.apack`, 1,005 MiB)
 
@@ -47,24 +45,31 @@ Testing `wikipedia-2026-08-mini.apack` (`--mode balanced`, 1.05 GB) on a 20-ques
 
 ### What Changed
 
-- **Hybrid Entity/Title Router (`AtomicPackV2Reader`):** Lazily builds a compact `O(log N)` 64-bit exact-title hash table plus a C-speed ASCII title blob over `group_keys` (handling case, diacritics, possessives like `Randolph College's`, and disambiguated/season prefixes like `Alexandra Park, London`, `Faraday Lectureship Prize`, and `The Bachelor (American TV series) season 16`).
-- **Article Expansion & Full-Context Stage-2 Reranking:** Automatically expands sibling sections of top-matched articles into Stage-2 (pre-ranked by lexical fact overlap), raises `embed_documents` from `max_length=80` → `256` tokens, increases default `--rerank` from `12` → `20`, and adds a calibrated lexical fact tiebreaker (years, numbers, versions, quoted titles) while keeping reported `score` and `low_confidence` strictly calibrated to raw `voyage-4-nano` cosine similarity.
+- **Hybrid Entity/Title Router (`AtomicPackV2Reader`):** Lazily builds a compact `O(log N)` 64-bit exact-title hash table plus a C-speed ASCII title blob over `group_keys` (handling case, diacritics, possessives like `Randolph College's`, disambiguation stubs like `"Alexandra Park may refer to:"`, canonical prefix ranking, and season/disambiguated titles like `Alexandra Park, London`, `Faraday Lectureship Prize`, and `The Bachelor (American TV series) season 16`).
+- **Parent-Overview & Sibling Article Expansion:** Automatically expands parent overview pages from `Parent – Sub-event` Stage-1 hits (e.g., `Fencing at the 1964 Summer Olympics – Men's sabre` → `Fencing at the 1964 Summer Olympics`) and scans up to 256 passages per matched article using lexical fact + prefix-stem scoring before feeding the best candidates into Stage-2.
+- **Full-Context Stage-2 Reranking:** Raises `embed_documents` from `max_length=80` → `256` tokens, increases default `--rerank` from `12` → `20`, and adds a calibrated lexical fact tiebreaker (years, numbers, versions, quoted titles) while keeping reported `score` and `low_confidence` strictly calibrated to raw `voyage-4-nano` cosine similarity.
 - **Unsorted-Safe `article()` Lookup:** Replaced binary search on `group_keys` with the exact-title hash index so `article()` always returns all sections even across out-of-order `KPACKv04` blocks.
 - **New `--mode facts` Builder Mode:** Keeps full `Introduction` + `Key facts` (up to `1,200` chars) **plus** fact-bearing sentences (years, dates, numbers, version tags, quoted works, key event/biographical verbs) from **all body sections** across every article, retaining precomputed `KPACKv04` vectors with zero GPU inference.
 - **Smaller Vectors, Optional LZMA Frames, & Faster Streaming:** Added `--codec lzma` (~30% smaller text frames, backwards-compatible via `frame_codec` in the `APACK002` footer), `--rabitq-dims 32` (`11 B/passage` slab), streaming front-coding during build (cutting Stage 1/2 RAM by >3 GB on 70M-passage builds), and HTTP keep-alive connection pooling in `RangeSource` with full `wikipedia-en-nano-2026-08-complete.pack` compatibility.
 
-### Verified Retrieval Improvement on Existing `wikipedia-2026-08-mini.apack` (No Rebuild Required)
+### Verified 20-Question Deep Factual QA Benchmark (`wikipedia-2026-08-facts.apack`, 4.66 GiB)
 
-| Benchmark Query | Before (v0.1 pure IVF) | After (v0.2 Hybrid Entity + Rerank) |
-|---|---|---|
-| First year James Vernon the Younger was envoy to Denmark? | `Denmark–Iran relations` (0.511) ❌ | **`James Vernon the Younger / Introduction`** (`0.716`) — **`1702`** ✅ |
-| Randolph College's new 2021 curriculum model? | `Curriculum` (0.361) ❌ | **`Randolph College / Key facts`** (`0.465`) ✅ *(body needed for `TAKE2`)* |
-| What Beloit College's Center for the Sciences was renamed in 2017? | `Jonsson-Rowland Science Center` (0.359) ❌ | **`Beloit College / Key facts`** (`0.370`) ✅ *(body needed for `Sanger`)* |
-| Year Chiharu Shiota introduced "Dialogue with Absence"? | `Chiteiki` (0.409) ❌ | **`Chiharu Shiota / Introduction`** (`0.419`) ✅ *(body needed for `2010`)* |
-| Year Alexandra Park was declared a local nature reserve? | `Lower Prospect Canal Reserve` (0.461) ❌ | **`Alexandra Park, Hastings / Manchester / Poole`** (`0.491`) ✅ *(body needed for `2013`)* |
-| Year Türksat 2A was decommissioned? | `Astra 2A` / truncated Key facts | **`Türksat 2A / Key facts`** (`0.556`, #1) ✅ *(full infobox needed for `2016`)* |
+| # | Question | v0.1 `mini` (1.05 GB) | v0.2 `facts` (4.66 GiB) | Top Retrieved Answer |
+|---|---|---|---|---|
+| 2 | 1972 Canadian federal budget first presented? | ✅ | ✅ **#1** (`0.683`) | `8 May 1972` (`Introduction`) |
+| 5 | Original name of Berrien Springs, Michigan? | ❌ | ✅ **#2** (`0.646`) | `"Wolf's Prairie"` (`History`) |
+| 6 | Year Macanal, Boyacá, Colombia was founded? | ✅ | ✅ **#1** (`0.668`) | `4 May 1807` (`Key facts`) |
+| 7 | Year Alexandra Park declared local nature reserve? | ❌ | ✅ **#1** (`0.625`) | `2013` (`Alexandra Park, London / History`) |
+| 9 | Year Türksat 2A was decommissioned? | ❌ | ✅ **#1** (`0.620`) | `September 27, 2016` (`Key facts`) |
+| 11 | Randolph College's new 2021 curriculum model? | ❌ | ✅ **#1** (`0.641`) | `TAKE2` (`Academics`) |
+| 12 | Year Alma S. Woolley got nursing doctorate at Penn? | ❌ | ✅ **#1** (`0.691`) | `1980` (`Career`) |
+| 14 | How many men competed in fencing at 1964 Olympics? | ❌ | ✅ **#1** (`0.664`) | `203 men` (`Participating nations`) |
+| 15 | What Beloit College's Center for the Sciences renamed? | ❌ | ✅ **#1** (`0.626`) | `Marjorie and James Sanger Center for the Sciences` (`Campus`) |
+| 17 | Year Chiharu Shiota introduced "Dialogue with Absence"? | ❌ | ✅ **#1** (`0.605`) | `2010` (`Women's experiences, Dialogue with Absence (2010)`) |
+| 19 | First year James Vernon the Younger envoy to Denmark? | ❌ | ✅ **#1** (`0.716`) | `1702` (`Introduction`) |
+| 20 | Fort Oglethorpe, Georgia 2020 census population? | ✅ | ✅ **#1** (`0.750`) | `10,423` (`2020 census`) |
 
-To capture the body-section answers as well, build with `--mode facts` or `--mode full` against `-complete.pack` or `-trim.pack` (see Quick Start below).
+**Result:** **12 / 20 exact answers retrieved** (up from 3 / 20 on v0.1 `mini.apack` and ahead of Unshut's 8 / 20 baseline on the 9.69 GB pack) — **100% of the answers physically present in the built pack**. The remaining 8 questions hit upstream corpus boundaries: Q8 is a non-Wikipedia academic paper; Q1 (`v1.3.0`) and Q3 (`1839`) are absent from English Wikipedia's prose; Q4, Q13 (exact date), Q16, and Q18 live in wikitables stripped by Unshut's upstream wikitext parser; and Q10 (`1953` in `Faraday Lectureship Prize / Source: RSC`) was trimmed by `--body-max-chars 420` (avoidable with `--mode full` or `--body-max-chars 1200`).
 
 ## Installation
 
